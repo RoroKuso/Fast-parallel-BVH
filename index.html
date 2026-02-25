@@ -1,0 +1,1900 @@
+<!doctype html>
+
+<html>
+  <style>
+    input[type="range"] {
+      width: 200px;
+    }
+  </style>
+  <head>
+    <meta charset="utf-8">
+    <title>CSC-52084-EP - Assignment 4 - Lighting and Reflectance in WebGPU - Solution</title>
+  </head>
+  <body style="margin-left:20%; margin-right:20%; padding:0">
+    <div style="text-align:center;">
+      <canvas width="1024" height="768"></canvas>
+      <p>
+      <input type="checkbox" id="raytracingCheckbox" >
+      <label for="raytracingCheckbox">Ray tracing</label>
+      <input type="checkbox" id="raytracedShadowsCheckbox">
+      <label for="raytracedShadowsCheckbox">Ray-traced shadows</label>
+      <input type="checkbox" id="animateCheckbox" checked>
+      <label for="animateCheckbox">Animate</label>
+      <input type="checkbox" id="showBVHCheckbox">
+      <label for="showBVHCheckbox">Show BVH</label>
+      <br />
+      <table style="margin:auto;">
+        <tr>
+          <td style="text-align:right;">
+            Albedo:
+          </td>
+          <td>
+            <input type="color" id="albedo_picker" style="width:200px;">
+          </td>
+        </tr>
+        <tr>
+          <td style="text-align:right;">
+            Roughness:
+          </td>
+          <td>
+            <input type="range" min="0" max="1" step="0.01" id="roughness_slider">
+          </td>
+          <td>
+            <span id="roughness_label">0.5</span>
+          </td>
+        </tr>
+        <tr>
+          <td style="text-align:right;">
+            Metalness:
+          </td> 
+          <td>
+            <input type="range" min="0" max="1" step="0.01" id="metalness_slider">
+          </td>
+          <td>
+            <span id="metalness_label">0.0</span>
+          <td>
+        </tr>
+      </table>
+      </p>
+    </div>
+    <div style = "text-align:left;">
+      Nothing here yet
+    </div>
+    <script>
+      const roughnessSlider = document.getElementById("roughness_slider");
+      const roughnessLabel = document.getElementById("roughness_label");
+
+      roughnessLabel.textContent = roughnessSlider.value;
+
+      roughnessSlider.addEventListener("input", () => {
+        roughnessLabel.textContent = roughnessSlider.value;
+      });
+
+      const metalnessSlider = document.getElementById("metalness_slider");
+      const metalnessLabel = document.getElementById("metalness_label");
+
+      metalnessLabel.textContent = metalnessSlider.value;
+
+      metalnessSlider.addEventListener("input", () => {
+        metalnessLabel.textContent = metalnessSlider.value;
+      });
+    </script>
+
+
+    <script type="module">
+
+      //-----------------------------------------------------------------------
+      // Loaders (shaders, meshes)
+      //-----------------------------------------------------------------------
+
+      async function loadShader(url) {
+        try {
+          const response = await fetch(url);
+          if (!response.ok) {
+            throw new Error(`Failed to load shader: ${url}`);
+          }
+          return await response.text();
+        } catch (error) {
+          console.error(error);
+          return null;
+        }
+      }
+
+      async function loadJSONMesh(url) {
+        try {
+          const response = await fetch(url);
+          if (!response.ok) {
+            throw new Error(`Failed to load mesh: ${url}`);
+          }
+          return await response.json();
+        } catch (error) {
+          console.error(error);
+          return null;
+        }
+      }
+
+      // Minimal 4x4 Matrix implementaton, to be used for the Model-View-Projection matrix
+
+      function mat4Identity() {
+        return new Float32Array([
+          1, 0, 0, 0,
+          0, 1, 0, 0,
+          0, 0, 1, 0,
+          0, 0, 0, 1,
+        ]);
+      }
+      
+      function mat4Translate(x, y, z) {
+        const m = mat4Identity();
+        m[12] = x;
+        m[13] = y;
+        m[14] = z;
+        return m;
+      }
+      
+      function mat4Multiply(a, b) {
+        const out = new Float32Array(16);
+        for (let col = 0; col < 4; col++) {
+          for (let row = 0; row < 4; row++) {
+            out[col * 4 + row] =
+              a[0 * 4 + row] * b[col * 4 + 0] +
+              a[1 * 4 + row] * b[col * 4 + 1] +
+              a[2 * 4 + row] * b[col * 4 + 2] +
+              a[3 * 4 + row] * b[col * 4 + 3];
+          }
+        }
+        return out;
+      }
+
+      function mat4Transpose(a) {
+        const out = new Float32Array(16);
+        out[0]  = a[0];
+        out[1]  = a[4];
+        out[2]  = a[8];
+        out[3]  = a[12];
+        out[4]  = a[1];
+        out[5]  = a[5];
+        out[6]  = a[9];
+        out[7]  = a[13];
+        out[8]  = a[2];
+        out[9]  = a[6];
+        out[10] = a[10];
+        out[11] = a[14];
+        out[12] = a[3];
+        out[13] = a[7];
+        out[14] = a[11];
+        out[15] = a[15];
+        return out;
+      }
+
+      function mat4Invert(a) {
+        const out = new Float32Array(16);
+
+        const a00 = a[0],  a01 = a[1],  a02 = a[2],  a03 = a[3];
+        const a10 = a[4],  a11 = a[5],  a12 = a[6],  a13 = a[7];
+        const a20 = a[8],  a21 = a[9],  a22 = a[10], a23 = a[11];
+        const a30 = a[12], a31 = a[13], a32 = a[14], a33 = a[15];
+
+        const b00 = a00 * a11 - a01 * a10;
+        const b01 = a00 * a12 - a02 * a10;
+        const b02 = a00 * a13 - a03 * a10;
+        const b03 = a01 * a12 - a02 * a11;
+        const b04 = a01 * a13 - a03 * a11;
+        const b05 = a02 * a13 - a03 * a12;
+        const b06 = a20 * a31 - a21 * a30;
+        const b07 = a20 * a32 - a22 * a30;
+        const b08 = a20 * a33 - a23 * a30;
+        const b09 = a21 * a32 - a22 * a31;
+        const b10 = a21 * a33 - a23 * a31;
+        const b11 = a22 * a33 - a23 * a32;
+
+        // Determinant
+        let det =
+          b00 * b11 -
+          b01 * b10 +
+          b02 * b09 +
+          b03 * b08 -
+          b04 * b07 +
+          b05 * b06;
+
+        if (!det) return null;
+        det = 1.0 / det;
+
+        out[0]  = ( a11 * b11 - a12 * b10 + a13 * b09) * det;
+        out[1]  = (-a01 * b11 + a02 * b10 - a03 * b09) * det;
+        out[2]  = ( a31 * b05 - a32 * b04 + a33 * b03) * det;
+        out[3]  = (-a21 * b05 + a22 * b04 - a23 * b03) * det;
+
+        out[4]  = (-a10 * b11 + a12 * b08 - a13 * b07) * det;
+        out[5]  = ( a00 * b11 - a02 * b08 + a03 * b07) * det;
+        out[6]  = (-a30 * b05 + a32 * b02 - a33 * b01) * det;
+        out[7]  = ( a20 * b05 - a22 * b02 + a23 * b01) * det;
+
+        out[8]  = ( a10 * b10 - a11 * b08 + a13 * b06) * det;
+        out[9]  = (-a00 * b10 + a01 * b08 - a03 * b06) * det;
+        out[10] = ( a30 * b04 - a31 * b02 + a33 * b00) * det;
+        out[11] = (-a20 * b04 + a21 * b02 - a23 * b00) * det;
+
+        out[12] = (-a10 * b09 + a11 * b07 - a12 * b06) * det;
+        out[13] = ( a00 * b09 - a01 * b07 + a02 * b06) * det;
+        out[14] = (-a30 * b03 + a31 * b01 - a32 * b00) * det;
+        out[15] = ( a20 * b03 - a21 * b01 + a22 * b00) * det;
+
+        return out;
+      }
+
+      function mat4Perspective(fovy, aspect, near, far) {
+        const f = 1.0 / Math.tan(fovy * 0.5);
+        const nf = 1.0 / (near - far);
+      
+        return new Float32Array([
+          f / aspect, 0, 0, 0,
+          0, f, 0, 0,
+          0, 0, far * nf, -1,
+          0, 0, (near * far) * nf, 0,
+        ]);
+      }
+
+      //-----------------------------------------------------------------------
+      // Geometric operators
+      //-----------------------------------------------------------------------
+
+      function vec3Length(x) {
+        return Math.sqrt (x[0]*x[0] + x[1]*x[1] + x[2]*x[2]);
+      }
+
+      function vec3Add(a, b) {
+        return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+      }
+
+      function vec3Sub(a, b) {
+        return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+      }
+
+      function vec3Mul(a, b) {
+        return [a[0] * b[0], a[1] * b[1], a[2] * b[2]];
+      }
+
+      function vec3Cross(a, b) {
+        return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+      }
+
+      function vec3Normalize(x) {
+        const l = vec3Length (x);
+        return [x[0]/l, x[1]/l, x[2]/l];
+      }
+
+      // Assumes the normal array exists at the right size
+      function computeNormals(mesh) {
+        const numOfTri = mesh.indices.length/3;
+        const length = mesh.normals.length;
+        for (let i = 0; i < length; ++i) {
+          mesh.normals[i] = 0.0;
+        }
+        for (let i = 0; i < numOfTri; ++i) {
+          const v0 = mesh.indices[3*i];
+          const v1 = mesh.indices[3*i+1];
+          const v2 = mesh.indices[3*i+2];
+          const p0 = [mesh.positions[3*v0], mesh.positions[3*v0+1], mesh.positions[3*v0+2]]; 
+          const p1 = [mesh.positions[3*v1], mesh.positions[3*v1+1], mesh.positions[3*v1+2]]; 
+          const p2 = [mesh.positions[3*v2], mesh.positions[3*v2+1], mesh.positions[3*v2+2]];
+          const e01 = vec3Sub(p1, p0); 
+          const e12 = vec3Sub(p2, p1);
+          const nt = vec3Normalize(vec3Cross(e01, e12));
+          mesh.normals[3*v0] += nt[0]; 
+          mesh.normals[3*v0+1] += nt[1]; 
+          mesh.normals[3*v0+2] += nt[2]; 
+          mesh.normals[3*v1] += nt[0]; 
+          mesh.normals[3*v1+1] += nt[1]; 
+          mesh.normals[3*v1+2] += nt[2]; 
+          mesh.normals[3*v2 ] += nt[0]; 
+          mesh.normals[3*v2 +1] += nt[1]; 
+          mesh.normals[3*v2 +2] += nt[2]; 
+        }
+        for (let i = 0; i < length/3; ++i) {
+          const ni = [mesh.normals[3*i], mesh.normals[3*i+1], mesh.normals[3*i+2]];
+          const nni = vec3Normalize (ni);
+          mesh.normals[3*i] = nni[0]; 
+          mesh.normals[3*i+1] = nni[1]; 
+          mesh.normals[3*i+2] = nni[2]; 
+        }
+      }
+
+
+
+      //-----------------------------------------------------------------------
+      // Primitives
+      //-----------------------------------------------------------------------
+
+      function createQuad(origin, edge0, edge1) {
+        const a = vec3Add(origin, edge0);
+        const b = vec3Add(a, edge1);
+        const c = vec3Add(origin, edge1);
+        const positions = origin.concat(a).concat(b).concat(c);
+        const n = /*vec3Normalize(*/vec3Cross(edge0, edge1)/*)*/;
+        const normals = n.concat(n).concat(n).concat(n);
+        const indices = [0, 1, 2, 0, 2, 3];
+        const mesh = {
+          positions: new Float32Array(positions),
+          normals: new Float32Array(normals),
+          indices: new Uint32Array(indices),
+        };
+        return mesh;
+      }
+
+      function createBox(width, height, length) {
+        const w = width/2.0;
+        const h = height/2.0;
+        const l = length/2.0;
+        const positions = [
+          -w, -h,  l,
+           w, -h,  l,
+           w,  h,  l,
+          -w,  h,  l,
+          -w, -h, -l,
+           w, -h, -l,
+           w,  h, -l,
+          -w,  h, -l,
+        ];
+        const den = vec3Length([w, h, l]);
+        const wn = w/den;
+        const hn = h/den;
+        const ln = l/den;
+        const normals = [
+          -wn, -hn,  ln,
+           wn, -hn,  ln,
+           wn,  hn,  ln,
+          -wn,  hn,  ln,
+          -wn, -hn, -ln,
+           wn, -hn, -ln,
+           wn,  hn, -ln,
+          -wn,  hn, -ln,
+        ];
+        const indices = [
+          0, 1, 2,
+          0, 2, 3,
+          1, 5, 6,
+          1, 6, 2,
+          5, 4, 7,
+          5, 7, 6,
+          4, 0, 3,
+          4, 3, 7,
+          3, 2, 6,
+          3, 6, 7,
+          4, 5, 1,
+          4, 1, 0,
+        ];
+        const mesh = {
+          positions: new Float32Array(positions),
+          normals: new Float32Array(normals),
+          indices:
+            positions.length / 3 > 65535
+              ? new Uint32Array(indices)
+              : new Uint16Array(indices)
+        };
+        return mesh;
+      }
+
+      function createCube(size) {
+        return createBox(size, size, size);
+      }
+
+      function createSphere(radius, latitudeRes, longitudeRes) {
+        const positions = [];
+        const normals = [];
+        const indices = [];
+      
+        for (let lat = 0; lat <= latitudeRes; lat++) {
+          const theta = lat * Math.PI / latitudeRes;
+          const sinTheta = Math.sin(theta);
+          const cosTheta = Math.cos(theta);
+      
+          for (let lon = 0; lon <= longitudeRes; lon++) {
+            const phi = lon * 2 * Math.PI / longitudeRes;
+            const sinPhi = Math.sin(phi);
+            const cosPhi = Math.cos(phi);
+      
+            const x = cosPhi * sinTheta;
+            const y = cosTheta;
+            const z = sinPhi * sinTheta;
+      
+            positions.push(radius * x, radius * y, radius * z);
+            normals.push(x, y, z);
+          }
+        }
+      
+        for (let lat = 0; lat < latitudeRes; lat++) {
+          for (let lon = 0; lon < longitudeRes; lon++) {
+            const first = lat * (longitudeRes + 1) + lon;
+            const second = first + longitudeRes + 1;
+      
+            indices.push(
+              first, first + 1, second, 
+              second, first + 1, second + 1 
+            );
+          }
+        }
+      
+        const mesh = {
+          positions: new Float32Array(positions),
+          normals: new Float32Array(normals),
+          indices: new Uint32Array(indices)
+        };
+        return mesh;
+      }
+
+      async function createRam() {
+        const ramData = await loadJSONMesh('meshes/penguin.json');
+
+        const mesh = {
+          positions: new Float32Array(ramData.positions),
+          normals: new Float32Array(ramData.positions),
+          indices: new Uint32Array(ramData.indices)
+        };
+        computeNormals (mesh);
+        return mesh;
+
+      }
+
+      //-----------------------------------------------------------------------
+      // Camera
+      //-----------------------------------------------------------------------
+
+      function getCameraPosition(camera) {
+        return [
+          camera.target[0] + camera.radius * Math.cos(camera.pitch) * Math.sin(camera.yaw),
+          camera.target[1] + camera.radius * Math.sin(camera.pitch),
+          camera.target[2] + camera.radius * Math.cos(camera.pitch) * Math.cos(camera.yaw)
+        ];
+      }
+
+      function pan(camera, dx, dy) {
+        const cosYaw = Math.cos(camera.yaw);
+        const sinYaw = Math.sin(camera.yaw);
+
+        // right vector
+        const rightX = cosYaw;
+        const rightZ = -sinYaw;
+
+        // up vector (world up)
+        const upX = 0;
+        const upY = 1;
+        const upZ = 0;
+
+        const scale = camera.radius * camera.panSpeed;
+
+        camera.target[0] -= (rightX * dx - upX * dy) * scale;
+        camera.target[1] -= dy * scale;
+        camera.target[2] -= (rightZ * dx - upZ * dy) * scale;
+      }
+
+      function lookAt(out, eye, target, up) {
+        let zx = eye[0] - target[0];
+        let zy = eye[1] - target[1];
+        let zz = eye[2] - target[2];
+
+        let len = Math.hypot(zx, zy, zz);
+        zx /= len; zy /= len; zz /= len;
+
+        let xx = up[1] * zz - up[2] * zy;
+        let xy = up[2] * zx - up[0] * zz;
+        let xz = up[0] * zy - up[1] * zx;
+
+        len = Math.hypot(xx, xy, xz);
+        xx /= len; xy /= len; xz /= len;
+
+        const yx = zy * xz - zz * xy;
+        const yy = zz * xx - zx * xz;
+        const yz = zx * xy - zy * xx;
+
+        out[0] = xx; out[1] = yx; out[2] = zx; out[3] = 0;
+        out[4] = xy; out[5] = yy; out[6] = zy; out[7] = 0;
+        out[8] = xz; out[9] = yz; out[10] = zz; out[11] = 0;
+        out[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+        out[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+        out[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+        out[15] = 1;
+      }
+
+      function updateCamera(camera) {
+        const eye = getCameraPosition(camera);
+        lookAt(camera.viewMat, eye, camera.target, camera.up);
+      }
+
+      function createCamera(aspect) {
+        const camera = {};
+        camera.modelMat = mat4Identity(0, 0, 0);
+        camera.viewMat  = mat4Identity(); 
+        // Intrinsic parameters
+        camera.fov = Math.PI / 4.0; // in radian
+        camera.aspect = aspect;
+        camera.near = 0.1;
+        camera.far = 10000.0;
+        camera.projMat  = mat4Perspective(
+          camera.fov,
+          camera.aspect,
+          camera.near,
+          camera.far
+        );
+        camera.yaw = 0; // In radian
+        camera.pitch = 0;
+        camera.radius = 1.0;
+        
+        camera.target = [0.0, 0.0, 0.0];
+        camera.up = [0, 1, 0];
+        
+        camera.rotateSpeed = 0.005;
+        camera.zoomSpeed = 0.001;
+        camera.panSpeed = 0.002;
+        
+        camera.minRadius = 1;
+        camera.maxRadius = 10000;
+  
+        camera.dragging = false;
+        camera.panning = false;
+        camera.lastX = 0;
+        camera.lastY = 0;
+        return camera;
+      }
+      
+      //-----------------------------------------------------------------------
+      // Material and color helpers
+      //-----------------------------------------------------------------------
+
+      function hexToSrgb(hex) {
+        return [
+          parseInt(hex.slice(1, 3), 16) / 255,
+          parseInt(hex.slice(3, 5), 16) / 255,
+          parseInt(hex.slice(5, 7), 16) / 255,
+        ];
+      }
+
+      function srgbToLinear(c) {
+        return c <= 0.04045
+          ? c / 12.92
+          : Math.pow((c + 0.055) / 1.055, 2.4);
+      }
+
+      function srgbVec3ToLinear(rgb) {
+        return rgb.map(srgbToLinear);
+      }
+
+      function linearToSrgb(c) {
+        return c <= 0.0031308
+          ? 12.92 * c
+          : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+      }
+
+      function linearVec3ToSrgb(rgb) {
+        return rgb.map(linearToSrgb);
+      }
+
+      function srgbToHex(rgb) {
+        const toByte = c =>
+          Math.min(255, Math.max(0, Math.round(c * 255)));
+
+        const r = toByte(rgb[0]).toString(16).padStart(2, "0");
+        const g = toByte(rgb[1]).toString(16).padStart(2, "0");
+        const b = toByte(rgb[2]).toString(16).padStart(2, "0");
+
+        return `#${r}${g}${b}`;
+      }
+
+      //-----------------------------------------------------------------------
+      // Scene
+      //-----------------------------------------------------------------------
+
+      async function debugLogBounds(GPUApp, buffer) {
+        const readBuffer = GPUApp.device.createBuffer({
+          size: 32, // 8 floats * 4 bytes
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+        });
+
+        // Copy the result to the read buffer
+        const commandEncoder = GPUApp.device.createCommandEncoder();
+        commandEncoder.copyBufferToBuffer(buffer, 0, readBuffer, 0, 32);
+        GPUApp.device.queue.submit([commandEncoder.finish()]);
+
+        // Map and read
+        await readBuffer.mapAsync(GPUMapMode.READ);
+        const range = readBuffer.getMappedRange();
+        const floats = new Float32Array(range);
+        
+        console.log("Global AABB bounds:", {
+          min: [floats[0], floats[1], floats[2]],
+          max: [floats[4], floats[5], floats[6]]
+        });
+        
+        readBuffer.unmap();
+      }
+
+      async function debugCheckSort(GPUApp, sourceBuffer, triangleCount) {
+        const bufferSize = triangleCount * 8; 
+        const readBuffer = GPUApp.device.createBuffer({
+          size: bufferSize,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+        });
+
+        const commandEncoder = GPUApp.device.createCommandEncoder();
+        commandEncoder.copyBufferToBuffer(sourceBuffer, 0, readBuffer, 0, bufferSize);
+        GPUApp.device.queue.submit([commandEncoder.finish()]);
+
+        await readBuffer.mapAsync(GPUMapMode.READ);
+        const arrayBuffer = readBuffer.getMappedRange();
+      
+        const data = new Uint32Array(arrayBuffer);
+
+        let isSorted = true;
+        let errorCount = 0;
+
+        console.log("--- Radix sort debug ---");
+        
+        // print the first 10 elements
+        const limit = Math.min(10, triangleCount);
+        for (let i = 0; i < limit; i++) {
+          console.log(`Sorted Slot ${i}: Morton code = ${data[i * 2]}, Triangle ID = ${data[i * 2 + 1]}`);
+        }
+        for (let i = 0; i < triangleCount - 1; i++) {
+          const currentCode = data[i * 2];
+          const nextCode = data[(i + 1) * 2];
+
+          if (currentCode > nextCode) {
+            if (isSorted) {
+              console.error(`🚨 Sort failed at slot ${i}! Code ${currentCode} is bigger than ${nextCode}.`);
+            }
+            isSorted = false;
+            errorCount++;
+          }
+        }
+
+        if (isSorted) {
+          console.log(`All ${triangleCount} triangles are sorted`);
+        } else {
+          console.error(`Sort failed with ${errorCount}/${triangleCount} out of order elements.`);
+        }
+
+        readBuffer.unmap();
+        readBuffer.destroy();
+    }
+
+      function createAABBWires(min, max) {
+        const vertices = [
+            // Bottom face
+            min[0], min[1], min[2],  max[0], min[1], min[2],
+            max[0], min[1], min[2],  max[0], min[1], max[2],
+            max[0], min[1], max[2],  min[0], min[1], max[2],
+            min[0], min[1], max[2],  min[0], min[1], min[2],
+            // Top face
+            min[0], max[1], min[2],  max[0], max[1], min[2],
+            max[0], max[1], min[2],  max[0], max[1], max[2],
+            max[0], max[1], max[2],  min[0], max[1], max[2],
+            min[0], max[1], max[2],  min[0], max[1], min[2],
+            // Vertical lines
+            min[0], min[1], min[2],  min[0], max[1], min[2],
+            max[0], min[1], min[2],  max[0], max[1], min[2],
+            max[0], min[1], max[2],  max[0], max[1], max[2],
+            min[0], min[1], max[2],  min[0], max[1], max[2],
+        ];
+        return new Float32Array(vertices);
+      }
+
+      async function createScene(camAspect) {
+        const scene = {};
+        const s = 0.5;
+        scene.camera =  createCamera(camAspect);
+        scene.camera.target = [0.0, s, 0.0];
+        scene.camera.radius = 4.0*s;
+        
+        // Lighting Env.
+        const tgt = [0.0, s, 0.0];
+        const ang = 0.3;
+        var rotatingLight = { position: [1.8*s, 1.8*s, 1.8*s], intensity: 0.8, color: [1.0, 1.0, 1.0], spot: tgt, angle: ang, useRaytracedShadows: true};
+        var keyLight = { position: [-0.75*s, 1.5*s, 1.5*s], intensity: 1.5, color: [1.0, 1.0, 1.0], spot: tgt, angle: ang, useRaytracedShadows: true};
+        var fillLight = { position: [0.75*s, 0.5*s, 1.5*s], intensity: 2.5, color: [0.0, 0.2, 0.8], spot: tgt, angle: ang, useRaytracedShadows: true};
+        var backLight = { position: [-0.75*s, 0.5*s, -0.75*s], intensity: 0.8, color: [0.7, 0.3, 0.0], spot: tgt, angle: ang, useRaytracedShadows: true};
+        scene.lightSources = [keyLight, fillLight, backLight, rotatingLight];
+        
+        // Materials
+        var greyMat = { albedo: [1.0, 1.0, 1.0], roughness: 1.0, metalness: 0.0 };
+        var redMat = { albedo: [1.0, 0.0, 0.0], roughness: 1.0, metalness: 0.0 };
+        var greenMat = { albedo: [0.0, 1.0, 0.0], roughness: 1.0, metalness: 0.0 };
+        var mainMat = { albedo: [0.8, 0.95, 0.85], roughness: 0.55, metalness: 0.0 };
+        scene.materials = [greyMat, redMat, greenMat, mainMat];
+        
+        // Meshes
+        var floorMesh = createQuad ([-s, 0.0, -s], [0.0, 0.0, 2.0*s], [2.0*s, 0.0, 0.0]); 
+        floorMesh.materialIndex = 0;
+        var ceilingMesh = createQuad ([-s, 2.0*s, -s], [2.0*s, 0.0, 0.0], [0.0, 0.0, 2.0*s]); 
+        ceilingMesh.materialIndex = 0;
+        var backWallMesh = createQuad ([-s, 0.0, -s], [2.0*s, 0.0, 0.0], [0.0, 2.0*s, 0.0]); 
+        backWallMesh.materialIndex = 0;
+        var leftWallMesh = createQuad ([-s, 0.0, -s], [0.0, 2.0*s, 0.0], [0.0, 0.0, 2.0*s]); 
+        leftWallMesh.materialIndex = 1;
+        var rightWallMesh = createQuad ([s, 0.0, -s], [0.0, 0.0, 2.0*s], [0.0, 2.0*s, 0.0]); 
+        rightWallMesh.materialIndex = 2;
+        var mainMesh = await createRam(); 
+        mainMesh.materialIndex = 3;
+        // scene.meshes = [floorMesh, ceilingMesh, backWallMesh, leftWallMesh, rightWallMesh, mainMesh];
+        scene.meshes = [floorMesh, mainMesh];
+        scene.time = 0;
+
+        // scene.aabb = {min: [0.0, 0.0, 0.0]}
+        scene.wireframeColor = [0.0, 1.0, 0.0, 1.0];
+        return scene;
+      }
+
+      async function createGPUApp() {
+        if (!navigator.gpu) {
+          throw new Error("WebGPU not supported on this browser.");
+        }
+        const GPUApp = {
+          // Components used for setting up the graphics environment
+          canvas: {},
+          // Implementation of WebGPU
+          adapter: {},
+          // GPU interface to create objects on the GPU
+          device: {},
+          // Configures WebGPU
+          context: {},
+          canvasFormat: {},
+          // GPU memory story the mesh data
+          meshBuffers:{},
+          // GPU memory used to pass parameters from CPU to GPU, such as the camera or light properties
+          uniformBuffer: {},
+          // Handle on GPU parameters
+          bindGroup: {},
+          // Handle on the GPU shaders
+          shaderModule: {},
+          // Organization of the input of the pipeline/vertex shader
+          vertexBuffersLayout: {},
+          // Organization of the 
+          bindGroupLayout: {},
+          // Rasterization pipeline
+          rasterizationPipeline: {},
+          // Ray Tracing pipeline
+          rayTracingPipeline: {},
+
+          // ----------------------------------- BVH stuff ------------------------------
+          // Pipelines
+          trianglePipeline: {},
+          aabbPipeline: {},
+          wireframePipeline: {},
+          mortonPipeline: {},
+          histogramPipeline: {},
+          offsetPipeline: {},
+          placePipeline: {},
+          buildTreePipeline: {},
+          aabbTreePipeline: {},
+
+          // Shader modules
+          globalAABBShaderModule: {},
+          wireframeShaderModule: {},
+          mortonShaderModule: {},
+          histogramShaderModule: {},
+          offsetShaderModule: {},
+          placeShaderModule: {},
+          buildTreeShaderModule: {},
+          aabbTreeShaderModule: {},
+
+          // Buffers
+          wireframeBuffer: {},
+          wireframeUniformBuffer: {},
+          wireframeUniformData: new Float32Array(20), // proj mat and line color
+          aabbStagingBuffer: {},
+          mortonBufferA: {},
+          mortonBufferB: {},
+          histogramBuffer: {},
+          offsetBuffer: {},
+          shiftBuffers: [],
+          treeBuffer: {},
+          bvhUniformBuffer: {},
+
+          // Bind groups
+          bindGroup1: {},
+          bindGroupLoop: {},
+          wireframeBindGroup: {},
+          wireframeBindGroupLayout: {},
+          mortonBindGroup: {},
+          mortonBindGroupLayout: {},
+          histogramBindGroups: [],
+          offsetBindGroup: {},
+          placeBindGroups: [],
+          buildTreeBindGroup: {},
+          aabbTreeBindGroup: {},
+
+          // Variables
+          triangleCount: 0,
+          workgroupSize: 256,
+          pass1Count: 0,
+          countFrame: 0,
+          numSortWorkgroups: 0,
+          // -----------------------------------------------------------------
+
+          // Depth map used to store per-pixel depth (Z-Buffer)
+          depthTexture: {},
+          // aligned buffer for Camera, light and material uniforms
+          uniformData : new Float32Array(94),
+        };
+        GPUApp.canvas = document.querySelector("canvas"),
+        GPUApp.adapter = await navigator.gpu.requestAdapter();
+        if (!GPUApp.adapter) {
+          throw new Error("No appropriate GPUAdapter found.");
+        }
+        GPUApp.device = await GPUApp.adapter.requestDevice();
+        GPUApp.context = GPUApp.canvas.getContext("webgpu");
+        GPUApp.canvasFormat = navigator.gpu.getPreferredCanvasFormat();
+        GPUApp.context.configure({
+          device: GPUApp.device,
+          format: GPUApp.canvasFormat,
+          alphaMode: "opaque",
+        });
+        return GPUApp;
+      }
+
+      function createGPUBuffer(device, data, usage) {
+        const buffer = device.createBuffer({
+          size: (data.byteLength + 3) & ~3, // 4-byte aligned
+          usage
+        });
+        device.queue.writeBuffer(buffer, 0, data);
+      
+        return buffer;
+      }
+
+      function createWireframeBuffer(GPUApp, vertices) {
+        const positions = createAABBWires(vertices.min, vertices.max);
+        const wireframeBuffer = createGPUBuffer(
+          GPUApp.device,
+          positions,
+          GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        );
+        GPUApp.device.queue.writeBuffer(wireframeBuffer, 0, positions);
+        return wireframeBuffer;
+      }
+
+      function createMeshBuffers(GPUApp, meshes) {
+        var positionsTotalLength = 0;
+        var normalsTotalLength = 0; 
+        var indicesTotalLength = 0;
+        
+        for (var i = 0; i < meshes.length; ++i) {
+          var m = meshes[i];
+          positionsTotalLength += m.positions.length;
+          normalsTotalLength += m.normals.length;
+          indicesTotalLength += m.indices.length;
+        }
+        var P = new Float32Array(positionsTotalLength);
+        var N = new Float32Array(normalsTotalLength);
+        var I = new Uint32Array(indicesTotalLength);
+        var M = new Uint32Array(4*meshes.length);
+        var positionsOffset = 0;
+        var normalsOffset = 0;
+        var indicesOffset = 0;
+        // var mainIndicesOffset = 0;
+
+        for (var i = 0; i < meshes.length; i++) {
+          var m = meshes[i];
+          var meshOffset = 4*i;
+          P.set (m.positions, positionsOffset);
+          M[meshOffset] = positionsOffset/3;
+          positionsOffset += m.positions.length;
+          N.set (m.normals, normalsOffset);
+          normalsOffset += m.normals.length;
+          I.set (m.indices, indicesOffset);
+          M[meshOffset+1] = indicesOffset/3;
+          M[meshOffset+2] = m.indices.length/3;
+          indicesOffset += m.indices.length;
+          M[meshOffset+3] = m.materialIndex;
+          // if (i < meshes.length - 1) {
+          //   mainIndicesOffset += m.indices.length;
+          // }
+        }
+        // console.log("offset: ", mainIndicesOffset);
+
+        // ------- BVH stuff -------
+        // the points of triangles in order [p0_0, p0_1, p0_2, p1_0, p1_1, p1_2, ...]
+        const mainMesh = meshes[meshes.length - 1];
+        var mainMeshIndicesLength = mainMesh.indices.length;
+        const triangle_count = mainMeshIndicesLength / 3;
+        const workgroupSize = 256;
+        GPUApp.triangleCount = triangle_count;
+        GPUApp.workgroupSize = workgroupSize;
+        const AABB_SIZE = 32;
+        const floats_per_triangle = 12;
+        const buffer_size = triangle_count * floats_per_triangle * 4 
+        var triangleData = new Float32Array(triangle_count * floats_per_triangle);
+        
+        for (var i = 0; i < triangle_count; i++) {
+          const i0 = mainMesh.indices[3*i + 0];
+          const i1 = mainMesh.indices[3*i + 1];
+          const i2 = mainMesh.indices[3*i + 2];
+
+          const base = i * 12;
+
+          triangleData[base + 0] = mainMesh.positions[3*i0 + 0];
+          triangleData[base + 1] = mainMesh.positions[3*i0 + 1];
+          triangleData[base + 2] = mainMesh.positions[3*i0 + 2];
+
+          triangleData[base + 4] = mainMesh.positions[3*i1 + 0];
+          triangleData[base + 5] = mainMesh.positions[3*i1 + 1];
+          triangleData[base + 6] = mainMesh.positions[3*i1 + 2];
+
+          triangleData[base + 8] = mainMesh.positions[3*i2 + 0];
+          triangleData[base + 9] = mainMesh.positions[3*i2 + 1];
+          triangleData[base + 10] = mainMesh.positions[3*i2 + 2];
+        }
+
+        const triangleBuffer = GPUApp.device.createBuffer({
+          label: "Primitive Buffer",
+          size: buffer_size,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, 
+        });
+
+        GPUApp.device.queue.writeBuffer(triangleBuffer, 0, triangleData);
+
+        GPUApp.pass1Count = Math.ceil(GPUApp.triangleCount / workgroupSize);
+        // console.log('pass1Count: ', GPUApp.pass1Count);
+        const pass1Size = GPUApp.pass1Count * AABB_SIZE;
+
+        const bufferA = GPUApp.device.createBuffer({
+          size: pass1Size,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+        });
+
+        const bufferB = GPUApp.device.createBuffer({
+          size: pass1Size, 
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+        });
+
+
+        // ---------------------- BVH stuff ----------------------
+
+        return {
+          positionBuffer: createGPUBuffer(
+            GPUApp.device,
+            P,
+            GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+          ),
+          
+          normalBuffer: createGPUBuffer(
+            GPUApp.device,
+            N,
+            GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+          ),
+          
+          indexBuffer: createGPUBuffer(
+            GPUApp.device,
+            I,
+            GPUBufferUsage.INDEX | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+          ),
+          meshBuffer: createGPUBuffer(
+            GPUApp.device,
+            M,
+            GPUBufferUsage.INDEX | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+          ),
+          triangleBuffer: triangleBuffer,
+          bufferA: bufferA,
+          bufferB: bufferB,
+          
+          indexFormat: "uint32"
+        };
+      }
+
+      function fillMaterialStagingBuffer(GPUApp, materials) {
+        var numOfMaterials = materials.length;
+        var sizeOfMaterial = 8; // in Float32, accounting for padding
+        for (var i = 0; i < numOfMaterials; i++) {
+          var m = materials[i];
+          var offset = i * sizeOfMaterial;
+          GPUApp.materialStagingBuffer.set(m.albedo, offset);
+          GPUApp.materialStagingBuffer[offset+3] = m.roughness;
+          GPUApp.materialStagingBuffer[offset+4] = m.metalness; 
+        }
+      }
+
+      function createMaterialBuffer(GPUApp, materials) {
+        var numOfMaterials = materials.length;
+        var sizeOfMaterial = 8; // in Float32, accounting for padding
+        GPUApp.materialStagingBuffer = new Float32Array(numOfMaterials*sizeOfMaterial);
+        fillMaterialStagingBuffer(GPUApp, materials);
+        return createGPUBuffer(
+            GPUApp.device,
+            GPUApp.materialStagingBuffer,
+            GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        );
+      }
+
+      function updateMaterialBuffer(GPUApp, materials) {
+        fillMaterialStagingBuffer(GPUApp, materials);
+        GPUApp.device.queue.writeBuffer(GPUApp.materialBuffer, 0, GPUApp.materialStagingBuffer);
+      }
+
+      function fillLightSourceStagingBuffer(GPUApp, lightSources) {
+        var numOfLightSources = lightSources.length;
+        var sizeOfLigthSource = 12; // in Float32, accounting for padding
+        var useRaytracedShadows = document.getElementById("raytracedShadowsCheckbox").checked;
+        for (var i = 0; i < numOfLightSources; i++) {
+          var l = lightSources[i];
+          var offset = i * sizeOfLigthSource;
+          GPUApp.lightSourceStagingBuffer.set(l.position, offset);
+          GPUApp.lightSourceStagingBuffer[offset+3] = l.intensity;
+          GPUApp.lightSourceStagingBuffer.set(l.color, offset+4);
+          GPUApp.lightSourceStagingBuffer[offset+7] = l.angle; 
+          GPUApp.lightSourceStagingBuffer.set(l.spot, offset+8); 
+          GPUApp.lightSourceStagingBuffer[offset+11] = (useRaytracedShadows == true ? 1 : 0); 
+        }
+      }
+
+      function createLightSourceBuffer(GPUApp, lightSources) {
+        var numOfLightSources = lightSources.length;
+        var sizeOfLigthSource = 12; // in Float32, accounting for padding
+        GPUApp.lightSourceStagingBuffer = new Float32Array(numOfLightSources*sizeOfLigthSource);
+        fillLightSourceStagingBuffer(GPUApp, lightSources);
+        return createGPUBuffer(
+            GPUApp.device,
+            GPUApp.lightSourceStagingBuffer,
+            GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        );
+      }
+
+      function updateLightSourceBuffer(GPUApp, lightSources) {
+        fillLightSourceStagingBuffer(GPUApp, lightSources);
+        GPUApp.device.queue.writeBuffer(GPUApp.lightSourceBuffer, 0, GPUApp.lightSourceStagingBuffer);
+      }
+
+
+      function updateWireframeShader(GPUApp, encoder, sourceBuffer) {
+        encoder.copyBufferToBuffer(sourceBuffer, 0, GPUApp.aabbStagingBuffer, 0, 32);
+        return true;
+      }
+
+      // Create and fill the GPU buffers used to store the geometry to render
+      function initGPUBuffers(GPUApp, scene) {
+
+        // ============================== Buffers ==============================
+        GPUApp.meshBuffers = createMeshBuffers(GPUApp, scene.meshes);
+        GPUApp.materialBuffer = createMaterialBuffer(GPUApp, scene.materials);
+        GPUApp.lightSourceBuffer = createLightSourceBuffer(GPUApp, scene.lightSources);
+        GPUApp.uniformBuffer = createGPUBuffer(
+          GPUApp.device, 
+          GPUApp.uniformData, 
+          GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+        );
+
+        GPUApp.aabbStagingBuffer = GPUApp.device.createBuffer({
+          size: 32, 
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+        });
+
+        GPUApp.aabbReadBuffer = GPUApp.device.createBuffer({
+          size: 32,
+          usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+        });
+
+        GPUApp.wireframeBuffer = createWireframeBuffer(GPUApp, {min: [0.0, 0.0, 0.0], max: [1.0, 1.0, 1.0]});
+
+        GPUApp.wireframeUniformBuffer = createGPUBuffer(
+          GPUApp.device, 
+          GPUApp.wireframeUniformData, 
+          GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+        );
+
+        GPUApp.mortonBufferA = GPUApp.device.createBuffer({
+          size: GPUApp.triangleCount * 8, // for each triangle, there is the morton code(u32) and index of the triangle(u32)
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+
+        GPUApp.mortonBufferB = GPUApp.device.createBuffer({
+          size: GPUApp.triangleCount * 8, // for each triangle, there is the morton code(u32) and index of the triangle(u32)
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+
+        GPUApp.numSortWorkgroups = Math.ceil(GPUApp.triangleCount / 256);
+        // console.log("GPUApp.numSortWorkgroups: ", GPUApp.numSortWorkgroups);
+        const histogramBufferSize = GPUApp.numSortWorkgroups * 16 * 4;
+        GPUApp.histogramBuffer = GPUApp.device.createBuffer({
+          label: "Histogram buffer(radix sort)",
+          size: histogramBufferSize,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+
+        GPUApp.offsetBuffer = GPUApp.device.createBuffer({
+          label: "Offset buffer(radix sort)",
+          size: histogramBufferSize,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+
+        for (let i = 0; i < 8; i++) {
+          const shift = i * 4;
+          const shiftBuffer = GPUApp.device.createBuffer({
+            size: 16,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+          });
+          // GPUApp.device.queue.writeBuffer(shiftBuffer, 0, new Uint32Array([shift]));
+          // GPUApp.shiftBuffers.push(shiftBuffer);
+          GPUApp.device.queue.writeBuffer(shiftBuffer, 0, new Uint32Array([shift, 0, 0, 0])); 
+          GPUApp.shiftBuffers.push(shiftBuffer);
+        }
+
+        GPUApp.bvhUniformBuffer = GPUApp.device.createBuffer({
+          size: 16,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
+        GPUApp.device.queue.writeBuffer(GPUApp.bvhUniformBuffer, 0, new Uint32Array([GPUApp.triangleCount, 0, 0, 0]));
+
+        const numTreeNodes = 2 * GPUApp.triangleCount - 1;
+        const treeNodeSize = 48; // 3 x u32(4bytes) + atomic<u32>(4bytes) + 2 x vec4<f32>(16bytes)
+        GPUApp.treeBuffer = GPUApp.device.createBuffer({
+          label: "BVH tree buffer",
+          size: numTreeNodes * treeNodeSize,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+
+        
+        // ============================== Bind groups ==============================
+        GPUApp.bindGroup = GPUApp.device.createBindGroup({
+          layout: GPUApp.bindGroupLayout,
+          entries: [{
+            binding: 0,
+            resource: { buffer: GPUApp.uniformBuffer },
+          },
+          {
+            binding: 1,
+            resource: { buffer: GPUApp.meshBuffers.positionBuffer },
+          },
+          {
+            binding: 2,
+            resource: { buffer: GPUApp.meshBuffers.normalBuffer },
+          },
+          {
+            binding: 3,
+            resource: { buffer: GPUApp.meshBuffers.indexBuffer },
+          },
+          {
+            binding: 4,
+            resource: { buffer: GPUApp.meshBuffers.meshBuffer },
+          },
+          {
+            binding: 5,
+            resource: { buffer: GPUApp.materialBuffer },
+          },
+          {
+            binding: 6,
+            resource: { buffer: GPUApp.lightSourceBuffer },
+          },
+          { 
+            binding: 7, 
+            resource: { buffer: GPUApp.treeBuffer } 
+          },
+          { 
+            binding: 8, 
+            resource: { buffer: GPUApp.mortonBufferA } 
+          }
+          ],
+        });
+
+        GPUApp.bindGroup1 = GPUApp.device.createBindGroup({
+          layout: GPUApp.trianglePipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: GPUApp.meshBuffers.triangleBuffer } },
+            // { binding: 1, resource: { buffer: GPUApp.meshBuffers.bufferB } },
+            { binding: 2, resource: { buffer: GPUApp.meshBuffers.bufferA } }
+          ]
+        });
+
+        GPUApp.bindGroupLoop = GPUApp.device.createBindGroup({
+          layout: GPUApp.aabbPipeline.getBindGroupLayout(0),
+          entries: [
+            // { binding: 0, resource: { buffer: GPUApp.meshBuffers.triangleBuffer } },
+            { binding: 1, resource: { buffer: GPUApp.meshBuffers.bufferA } },
+            { binding: 2, resource: { buffer: GPUApp.meshBuffers.bufferB } } 
+          ]
+        });
+
+        GPUApp.wireframeBindGroup = GPUApp.device.createBindGroup({
+          layout: GPUApp.wireframeBindGroupLayout,
+          entries: [{
+            binding: 0,
+            resource: { buffer: GPUApp.wireframeUniformBuffer },
+          },
+          {
+            binding: 1,
+            resource: { buffer: GPUApp.wireframeBuffer},
+          },
+          { 
+            binding: 2, 
+            resource: { buffer: GPUApp.treeBuffer} 
+          }],
+        });
+
+        GPUApp.mortonBindGroup = GPUApp.device.createBindGroup({
+          layout: GPUApp.mortonPipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: GPUApp.meshBuffers.triangleBuffer } },
+            // { binding: 1, resource: { buffer: GPUApp.wireframeBuffer } },
+            { binding: 1, resource: { buffer: GPUApp.aabbStagingBuffer } },
+            { binding: 2, resource: { buffer: GPUApp.mortonBufferA } }
+          ]
+        });      
+
+        
+        let pingBuffer = GPUApp.mortonBufferA;
+        let pongBuffer = GPUApp.mortonBufferB;
+        for (let i = 0; i < 8; i++) { // creating all bind groups beforehand
+          GPUApp.histogramBindGroups.push(GPUApp.device.createBindGroup({
+            layout: GPUApp.histogramPipeline.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: pingBuffer } },
+              { binding: 1, resource: { buffer: GPUApp.histogramBuffer } },
+              { binding: 2, resource: { buffer: GPUApp.shiftBuffers[i] } }
+            ]
+          }));
+
+          GPUApp.placeBindGroups.push(GPUApp.device.createBindGroup({
+            layout: GPUApp.placePipeline.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: pingBuffer } },
+              { binding: 1, resource: { buffer: GPUApp.offsetBuffer } },
+              { binding: 2, resource: { buffer: pongBuffer } },
+              { binding: 3, resource: { buffer: GPUApp.shiftBuffers[i] } }
+            ]
+          }));
+
+          let temp = pingBuffer;
+          pingBuffer = pongBuffer;
+          pongBuffer = temp;
+        }
+
+        GPUApp.offsetBindGroup = GPUApp.device.createBindGroup({
+          layout: GPUApp.offsetPipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: GPUApp.histogramBuffer } },
+            { binding: 1, resource: { buffer: GPUApp.offsetBuffer } }
+          ]
+        });
+
+        GPUApp.buildTreeBindGroup = GPUApp.device.createBindGroup({
+          layout: GPUApp.buildTreePipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: GPUApp.mortonBufferA } }, // the sorted keys
+            { binding: 1, resource: { buffer: GPUApp.treeBuffer } },
+            { binding: 2, resource: { buffer: GPUApp.bvhUniformBuffer } }
+          ]
+        });
+
+        GPUApp.aabbTreeBindGroup = GPUApp.device.createBindGroup({
+          layout: GPUApp.aabbTreePipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: GPUApp.meshBuffers.triangleBuffer } },
+            { binding: 1, resource: { buffer: GPUApp.mortonBufferA } },
+            { binding: 2, resource: { buffer: GPUApp.treeBuffer } }
+          ]
+        });
+
+      }
+
+      async function initRenderPipeline(GPUApp) {
+
+        const [
+          main_shadersCode, 
+          globalAABB_shadersCode, 
+          wireframe_shadersCode,
+          morton_shadersCode,
+          histogramShaderCode,
+          offsetShaderCode,
+          placeShaderCode,
+          buildTreeShaderCode,
+          aabbTreeShaderCode
+        ] = await Promise.all([
+          loadShader('shaders/main_rendering.wgsl'),
+          loadShader('shaders/global_aabb.wgsl'),
+          loadShader('shaders/wireframe.wgsl'),
+          loadShader('shaders/mortonCode.wgsl'),
+          loadShader('shaders/radixSort_histogram.wgsl'),
+          loadShader('shaders/radixSort_offset.wgsl'),
+          loadShader('shaders/radixSort_placeTriangles.wgsl'),
+          loadShader('shaders/buildRadixTree.wgsl'),
+          loadShader('shaders/aabbRadixTree.wgsl')
+        ]);
+
+        // ======================= Shader modules =======================
+        GPUApp.shaderModule = GPUApp.device.createShaderModule({
+          label: "Main shaders (raster and RT)",
+          code: main_shadersCode
+        });
+
+        GPUApp.globalAABBShaderModule = GPUApp.device.createShaderModule({
+          label: "Global AABB reduction shaders",
+          code: globalAABB_shadersCode
+        });
+
+        GPUApp.wireframeShaderModule = GPUApp.device.createShaderModule({
+          label: "Wireframe shaders",
+          code: wireframe_shadersCode
+        });
+
+        GPUApp.mortonShaderModule = GPUApp.device.createShaderModule({
+          label: "Morton code shaders",
+          code: morton_shadersCode
+        });
+
+        GPUApp.histogramShaderModule = GPUApp.device.createShaderModule({
+          label: "Histogram shaders(radix sort)",
+          code: histogramShaderCode
+        });
+
+        GPUApp.offsetShaderModule = GPUApp.device.createShaderModule({
+          label: "Offset shaders(radix sort)",
+          code: offsetShaderCode
+        });
+
+        GPUApp.placeShaderModule = GPUApp.device.createShaderModule({
+          label: "Placing shaders(radix sort)",
+          code: placeShaderCode
+        });
+
+        GPUApp.buildTreeShaderModule = GPUApp.device.createShaderModule({
+          label: "Build radix tree shader",
+          code: buildTreeShaderCode
+        });
+
+        GPUApp.aabbTreeShaderModule = GPUApp.device.createShaderModule({
+          label: "AABB radix tree shader",
+          code: aabbTreeShaderCode
+        });
+
+        // ======================= Bind group layouts =======================
+        GPUApp.bindGroupLayout = GPUApp.device.createBindGroupLayout({
+          entries: [{
+            binding: 0,
+            visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+            buffer: { type: "uniform" },
+          },
+          {
+            binding: 1,
+            visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+            buffer: { type: "read-only-storage" },
+          },
+          {
+            binding: 2,
+            visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+            buffer: { type: "read-only-storage" },
+          },
+          {
+            binding: 3,
+            visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+            buffer: { type: "read-only-storage" },
+          },
+          {
+            binding: 4,
+            visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+            buffer: { type: "read-only-storage" },
+          },
+          {
+            binding: 5,
+            visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+            buffer: { type: "read-only-storage" },
+          },
+          {
+            binding: 6,
+            visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+            buffer: { type: "read-only-storage" },
+          },
+          {
+            binding: 7,
+            visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+            buffer: { type: "read-only-storage" },
+          },
+          {
+            binding: 8,
+            visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+            buffer: { type: "read-only-storage" },
+          }
+          ],
+        });
+
+        GPUApp.wireframeBindGroupLayout = GPUApp.device.createBindGroupLayout({
+          entries: [{
+            binding: 0,
+            visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+            buffer: { type: "uniform" },
+          },
+          {
+            binding: 1,
+            visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+            buffer: { type: "read-only-storage" },
+          },
+          {
+            binding: 2, 
+            visibility: GPUShaderStage.VERTEX, 
+            buffer: { type: "read-only-storage" } ,
+          }],
+        }); 
+
+        // ======================= Pipelines =======================
+        GPUApp.rasterizationPipeline = GPUApp.device.createRenderPipeline({
+            label: "rasterizationPipeline",
+            //layout: "auto",
+            layout: GPUApp.device.createPipelineLayout({
+              bindGroupLayouts: [GPUApp.bindGroupLayout],
+            }),
+            vertex: {
+              module: GPUApp.shaderModule,
+              entryPoint: "rasterVertexMain",
+              // buffers: GPUApp.vertexBuffersLayout // Not needed anymore, we'll go through storage buffers only
+            },
+            fragment: {
+              module: GPUApp.shaderModule,
+              entryPoint: "rasterFragmentMain",
+              targets: [{
+                format: GPUApp.canvasFormat
+              }]
+            },
+            primitive: {
+              topology: "triangle-list", // use "line-list" for sanity check
+              cullMode: "back", // activate backface culling
+            },
+            depthStencil: {
+              format: "depth24plus",   // Must match depth texture
+              depthWriteEnabled: true,
+              depthCompare: "less",    // Standard depth (Z) test
+          },
+        });
+
+        // Texture used for the Z-Buffer depth test
+        GPUApp.depthTexture = GPUApp.device.createTexture({
+          size: [GPUApp.canvas.width, GPUApp.canvas.height],
+          format: "depth24plus",
+          usage: GPUTextureUsage.RENDER_ATTACHMENT,
+        });
+
+        GPUApp.rayTracingPipeline = GPUApp.device.createRenderPipeline({
+            label: "rayTracingPipeline",
+            //layout: "auto",
+            layout: GPUApp.device.createPipelineLayout({
+              bindGroupLayouts: [GPUApp.bindGroupLayout],
+            }),
+            vertex: {
+              module: GPUApp.shaderModule,
+              entryPoint: "rayVertexMain",
+            },
+            fragment: {
+              module: GPUApp.shaderModule,
+              entryPoint: "rayFragmentMain",
+              targets: [{
+                format: GPUApp.canvasFormat
+              }]
+            },
+            primitive: {
+              topology: "triangle-list", // use "line-list" for sanity check
+              cullMode: "back", // activate backface culling
+            },
+            depthStencil: {
+              format: "depth24plus",   // Must match depth texture
+              depthWriteEnabled: true,
+              depthCompare: "less",    // Standard depth (Z) test
+          },
+        });
+
+        GPUApp.trianglePipeline = GPUApp.device.createComputePipeline({
+          label: 'trianglePipeline',
+          layout: 'auto',
+          compute: {
+            module: GPUApp.globalAABBShaderModule,
+            entryPoint: 'reduce_triangles',
+          },
+        });
+
+        GPUApp.aabbPipeline = GPUApp.device.createComputePipeline({
+          label: 'aabbPipeline',
+          layout: 'auto',
+          compute: {
+            module: GPUApp.globalAABBShaderModule,
+            entryPoint: 'reduce_aabbs',
+          },
+        });
+
+        GPUApp.wireframePipeline = GPUApp.device.createRenderPipeline({
+          label: 'wireframePipeline',
+          layout: GPUApp.device.createPipelineLayout({
+              bindGroupLayouts: [GPUApp.wireframeBindGroupLayout],
+            }),
+          vertex: {
+            module: GPUApp.wireframeShaderModule,
+            entryPoint: 'vert_main',
+            buffers: [{
+              arrayStride: 12, // 3 floats * 4 bytes
+              stepMode: 'vertex',
+              attributes: [{
+                shaderLocation: 0,
+                offset: 0,
+                format: 'float32x3'
+              }]
+            }]
+          },
+          fragment: {
+              module: GPUApp.wireframeShaderModule,
+              entryPoint: "frag_main",
+              targets: [{
+                format: GPUApp.canvasFormat
+              }]
+          },
+          primitive: {
+            topology: "line-list",
+            cullMode: "back",
+          },
+          depthStencil: {
+            format: "depth24plus",
+            depthWriteEnabled: true,
+            depthCompare: "less-equal",
+          },
+        });
+
+        GPUApp.mortonPipeline = GPUApp.device.createComputePipeline({
+          label: 'mortonPipeline',
+          layout: 'auto',
+          compute: {
+            module: GPUApp.mortonShaderModule,
+            entryPoint: 'generate_keys',
+          },
+        });
+
+        GPUApp.histogramPipeline = GPUApp.device.createComputePipeline({
+          label: 'histogramPipeline',
+          layout: 'auto',
+          compute: {
+            module: GPUApp.histogramShaderModule,
+            entryPoint: 'main',
+          },
+        });
+
+        GPUApp.offsetPipeline = GPUApp.device.createComputePipeline({
+          label: 'offsetPipeline',
+          layout: 'auto',
+          compute: {
+            module: GPUApp.offsetShaderModule,
+            entryPoint: 'main',
+          },
+        });
+
+        GPUApp.placePipeline = GPUApp.device.createComputePipeline({
+          label: 'placePipeline',
+          layout: 'auto',
+          compute: {
+            module: GPUApp.placeShaderModule,
+            entryPoint: 'main',
+          },
+        });
+
+        GPUApp.buildTreePipeline = GPUApp.device.createComputePipeline({
+          label: 'buildTreePipeline',
+          layout: 'auto',
+          compute: { 
+            module: GPUApp.buildTreeShaderModule, 
+            entryPoint: 'main'
+          },
+        });
+
+        GPUApp.aabbTreePipeline = GPUApp.device.createComputePipeline({
+          label: 'aabbTreePipeline',
+          layout: 'auto',
+          compute: { 
+            module: GPUApp.aabbTreeShaderModule, 
+            entryPoint: 'main' 
+          },
+        });
+        
+      }
+
+      function syncUI() {
+        const roughnessSlider = document.getElementById("roughness_slider");
+        const roughnessLabel = document.getElementById("roughness_label");
+        roughnessSlider.value = scene.materials[scene.materials.length-1].roughness;
+        roughnessLabel.textContent = scene.materials[scene.materials.length-1].roughness.toFixed(2);
+      }
+
+      function initEvents (GPUApp, scene) {
+        GPUApp.canvas.addEventListener("mousedown", e => {
+          scene.camera.lastX = e.clientX;
+          scene.camera.lastY = e.clientY;
+
+          if (e.button === 0) scene.camera.dragging = true;   // left = rotate
+          if (e.button === 1 || e.button === 2) scene.camera.panning = true; // middle/right = pan
+        });
+
+        window.addEventListener("mouseup", () => {
+          scene.camera.dragging = false;
+          scene.camera.panning = false;
+        });
+
+        GPUApp.canvas.addEventListener("mousemove", e => {
+          const dx = e.clientX - scene.camera.lastX;
+          const dy = e.clientY - scene.camera.lastY;
+          scene.camera.lastX = e.clientX;
+          scene.camera.lastY = e.clientY;
+
+          if (scene.camera.dragging) {
+            scene.camera.yaw   -= dx * scene.camera.rotateSpeed;
+            scene.camera.pitch += dy * scene.camera.rotateSpeed;
+
+            const maxPitch = Math.PI / 2 - 0.01;
+            scene.camera.pitch = Math.max(-maxPitch, Math.min(maxPitch, scene.camera.pitch));
+          }
+
+          if (scene.camera.panning) {
+            pan(scene.camera, dx, -dy);
+          }
+        });
+
+        GPUApp.canvas.addEventListener("wheel", e => {
+          e.preventDefault();
+          scene.camera.radius *= 1 + e.deltaY * scene.camera.zoomSpeed;
+          scene.camera.radius = Math.max(scene.camera.minRadius, Math.min(scene.camera.maxRadius, scene.camera.radius));
+        }, { passive: false });
+
+        GPUApp.canvas.addEventListener("contextmenu", e => e.preventDefault());
+
+        var material = scene.materials[scene.materials.length-1];
+        const roughnessSlider = document.getElementById("roughness_slider");
+        roughnessSlider.value = material.roughness;
+        
+        roughnessSlider.addEventListener("input", () => {
+          material.roughness = parseFloat (roughnessSlider.value); 
+        });
+
+        const roughnessLabel = document.getElementById("roughness_label");
+        roughnessLabel.textContent = material.roughness.toFixed(2);
+        
+        const metalnessSlider = document.getElementById("metalness_slider");
+        metalnessSlider.value = material.metalness;
+
+        metalnessSlider.addEventListener("input", () => {
+          material.metalness = parseFloat (metalnessSlider.value); 
+        });
+
+        const metalnessLabel = document.getElementById("metalness_label");
+        metalnessLabel.textContent = material.metalness.toFixed(2);
+
+        const albedoPicker = document.getElementById("albedo_picker");
+        albedoPicker.value = srgbToHex (linearVec3ToSrgb (material.albedo));
+        albedoPicker.addEventListener("input", () => {
+          const srgb = hexToSrgb(albedoPicker.value);
+          const linearRgb = srgbVec3ToLinear(srgb);  
+          material.albedo = linearRgb;
+        });
+      }
+
+      function animate(scene, time) {
+        scene.time = time;
+        var t = time * 0.05;
+        const angle = t/40.0;
+        scene.lightSources[scene.lightSources.length-1].position = [0.5*Math.cos (angle), 0.9, 0.5*Math.sin (angle)];
+      }
+
+      function updateUniforms(GPUApp, scene) {
+        updateCamera(scene.camera);
+        GPUApp.uniformData.set(scene.camera.modelMat, 0);
+        GPUApp.uniformData.set(scene.camera.viewMat, 16);
+        const invViewMat = mat4Invert (scene.camera.viewMat);
+        GPUApp.uniformData.set(invViewMat, 32);
+        const transInvViewMat = mat4Transpose (invViewMat);
+        GPUApp.uniformData.set(transInvViewMat, 48);        
+        GPUApp.uniformData.set(scene.camera.projMat, 64);        
+        GPUApp.uniformData[80] = scene.camera.fov;
+        GPUApp.uniformData[81] = scene.camera.aspect;
+        GPUApp.uniformData[84] = scene.meshes.length;
+        GPUApp.uniformData[85] = scene.lightSources.length;
+        GPUApp.uniformData[86] = document.getElementById("showBVHCheckbox").checked ? 1 : 0;
+        GPUApp.uniformData[87] = GPUApp.triangleCount; // num leaves
+
+        GPUApp.device.queue.writeBuffer(
+          GPUApp.uniformBuffer,
+          0,
+          GPUApp.uniformData.buffer,
+          GPUApp.uniformData.byteOffset,
+          GPUApp.uniformData.byteLength
+        );
+      }
+
+      function updateWireframeUniforms(GPUApp, scene) {
+        updateCamera(scene.camera);      
+        const viewProj = mat4Multiply(scene.camera.projMat, scene.camera.viewMat);
+        GPUApp.wireframeUniformData.set(viewProj, 0);
+        GPUApp.wireframeUniformData.set(scene.wireframeColor, 16);         
+        GPUApp.device.queue.writeBuffer(
+          GPUApp.wireframeUniformBuffer,
+          0,
+          GPUApp.wireframeUniformData.buffer,
+          GPUApp.wireframeUniformData.byteOffset,
+          GPUApp.wireframeUniformData.byteLength
+        );
+      }
+
+      function renderFrame(GPUApp, scene, time) {
+        var useRayTracing = document.getElementById("raytracingCheckbox").checked;
+        const isAnimating = document.getElementById("animateCheckbox").checked;
+        if (isAnimating)
+          animate(scene, time);
+        updateUniforms(GPUApp, scene);
+        updateMaterialBuffer(GPUApp, scene.materials);
+        updateLightSourceBuffer(GPUApp, scene.lightSources);
+        updateWireframeUniforms(GPUApp, scene);
+
+        const encoder = GPUApp.device.createCommandEncoder();
+
+        var isnotok = false;
+        // Computing global AABB wireframe
+        if (GPUApp.countFrame < 2) {
+          const passEncoder = encoder.beginComputePass();
+          passEncoder.setPipeline(GPUApp.trianglePipeline);
+          passEncoder.setBindGroup(0, GPUApp.bindGroup1);
+          passEncoder.dispatchWorkgroups(Math.ceil(GPUApp.triangleCount / GPUApp.workgroupSize));
+
+          let inputBuffer = GPUApp.meshBuffers.bufferA;
+          let outputBuffer = GPUApp.meshBuffers.bufferB;
+          let currentCount = GPUApp.pass1Count;
+
+          passEncoder.setPipeline(GPUApp.aabbPipeline);
+
+          while (currentCount > 1) {
+            const bindGroupLoop = GPUApp.device.createBindGroup({
+              label: 'bindGrouploop',
+              layout: GPUApp.aabbPipeline.getBindGroupLayout(0),
+              entries: [
+                  // { binding: 0, resource: { buffer: GPUApp.meshBuffers.triangleBuffer } }, // Unused here
+                  { binding: 1, resource: { buffer: inputBuffer } },    // Input AABBs
+                  { binding: 2, resource: { buffer: outputBuffer } }    // Output AABBs
+              ]
+            });
+
+            passEncoder.setBindGroup(0, bindGroupLoop);
+
+            const dispatchSize = Math.ceil(currentCount / GPUApp.workgroupSize);
+            passEncoder.dispatchWorkgroups(dispatchSize);
+
+            let temp = inputBuffer;
+            inputBuffer = outputBuffer;
+            outputBuffer = temp;
+            
+            currentCount = dispatchSize;
+          }
+          
+          passEncoder.end();
+          isnotok = updateWireframeShader(GPUApp, encoder, inputBuffer);
+
+          debugLogBounds(GPUApp, inputBuffer);
+        }
+
+        // Morton code
+        const mortonEncoder = encoder.beginComputePass();
+        mortonEncoder.setPipeline(GPUApp.mortonPipeline);
+        mortonEncoder.setBindGroup(0, GPUApp.mortonBindGroup);
+
+        const dispatchCount = Math.ceil(GPUApp.triangleCount / GPUApp.workgroupSize);
+        mortonEncoder.dispatchWorkgroups(dispatchCount);
+        mortonEncoder.end();
+
+        // Radix sort. We do 8 pass because we have 8 * 4bits sequences in a 32 bits sequence(size of the morton code). We sort the codes by looking at each 4bits successively
+        // console.log("Sort Workgroups to Dispatch:", GPUApp.numSortWorkgroups);
+        const sortEncoder = encoder.beginComputePass();
+        for (let i = 0; i < 8; i++) {
+          sortEncoder.setPipeline(GPUApp.histogramPipeline);
+          sortEncoder.setBindGroup(0, GPUApp.histogramBindGroups[i]);
+          sortEncoder.dispatchWorkgroups(GPUApp.numSortWorkgroups);
+
+          sortEncoder.setPipeline(GPUApp.offsetPipeline);
+          sortEncoder.setBindGroup(0, GPUApp.offsetBindGroup);
+          sortEncoder.dispatchWorkgroups(1); // Single workgroup because we compute offsets sequentially (to avoid moving buffers between CPU and GPU)
+
+          sortEncoder.setPipeline(GPUApp.placePipeline);
+          sortEncoder.setBindGroup(0, GPUApp.placeBindGroups[i]);
+          sortEncoder.dispatchWorkgroups(GPUApp.numSortWorkgroups);
+        }
+        sortEncoder.end();
+
+        // Build radix tree
+        const bvhEncoder = encoder.beginComputePass();
+        bvhEncoder.setPipeline(GPUApp.buildTreePipeline);
+        bvhEncoder.setBindGroup(0, GPUApp.buildTreeBindGroup);
+        bvhEncoder.dispatchWorkgroups(Math.ceil((GPUApp.triangleCount - 1) / GPUApp.workgroupSize));
+
+        // Update it with aabb bounds
+        bvhEncoder.setPipeline(GPUApp.aabbTreePipeline);
+        bvhEncoder.setBindGroup(0, GPUApp.aabbTreeBindGroup);
+        bvhEncoder.dispatchWorkgroups(Math.ceil(GPUApp.triangleCount / GPUApp.workgroupSize));
+
+        bvhEncoder.end();
+
+
+
+        const renderPass = encoder.beginRenderPass({
+          label: "Main rendering pass",
+          colorAttachments: [{
+            view: GPUApp.context.getCurrentTexture().createView(),
+            loadOp: "clear",
+            clearValue: { r: 0, g: 0, b: 0, a: 1 },
+            storeOp: "store",
+          }],
+          sampleCount: 1,
+          depthStencilAttachment: {
+            view: GPUApp.depthTexture.createView(),
+            depthClearValue: 1.0,
+            depthLoadOp: "clear",
+            depthStoreOp: "store",
+          },
+        });
+
+        if (useRayTracing == true)
+          renderPass.setPipeline(GPUApp.rayTracingPipeline);
+        else {
+          renderPass.setPipeline(GPUApp.rasterizationPipeline);
+        }
+
+        renderPass.setBindGroup(0, GPUApp.bindGroup);
+
+        if (useRayTracing == false) {
+          for (var i = 0; i < scene.meshes.length; i++) {
+            renderPass.draw(scene.meshes[i].indices.length, 1, 0, i);
+          }
+        } else {
+          renderPass.draw(6); // 2 triangles for a full screen quad
+        }
+        
+        if (document.getElementById("showBVHCheckbox").checked && !useRayTracing) {
+          renderPass.setPipeline(GPUApp.wireframePipeline);
+          renderPass.setBindGroup(0, GPUApp.wireframeBindGroup);
+          renderPass.setVertexBuffer(0, GPUApp.wireframeBuffer);
+          renderPass.draw(24, GPUApp.triangleCount, 0, GPUApp.triangleCount - 1);
+          // renderPass.draw(24, 2 * GPUApp.triangleCount - 1);
+        }
+
+        renderPass.end();
+
+        const commandBuffer = encoder.finish();
+        GPUApp.device.queue.submit([commandBuffer]);
+
+        // if (isnotok && GPUApp.countFrame <= 2) {
+        //   if (GPUApp.aabbReadBuffer.mapState === 'unmapped') {
+        //     const copyEncoder = GPUApp.device.createCommandEncoder();
+        //     copyEncoder.copyBufferToBuffer(GPUApp.aabbStagingBuffer, 0, GPUApp.aabbReadBuffer, 0, 32);
+        //     GPUApp.device.queue.submit([copyEncoder.finish()]);
+
+        //     GPUApp.aabbReadBuffer.mapAsync(GPUMapMode.READ).then(() => {
+        //       const range = GPUApp.aabbReadBuffer.getMappedRange();
+        //       const f32 = new Float32Array(range);
+              
+        //       const min = [f32[0], f32[1], f32[2]];
+        //       const max = [f32[4], f32[5], f32[6]];
+              
+        //       GPUApp.aabbReadBuffer.unmap();
+
+        //       const newVertices = createAABBWires(min, max);
+        //       GPUApp.device.queue.writeBuffer(GPUApp.wireframeBuffer, 0, newVertices);
+        //     });
+        //   }
+        // }
+
+        if (GPUApp.countFrame === 0) {
+          debugCheckSort(GPUApp, GPUApp.mortonBufferA, GPUApp.triangleCount);
+        }
+
+        GPUApp.countFrame += 1;
+        requestAnimationFrame(function(time) {renderFrame (GPUApp, scene, time)});
+      }
+
+
+      async function main() {
+        const GPUApp = await createGPUApp();
+        const camAspect = GPUApp.canvas.width/GPUApp.canvas.height;
+        await initRenderPipeline(GPUApp);
+        const scene = await createScene(camAspect);
+        initEvents (GPUApp, scene);
+        initGPUBuffers(GPUApp, scene);
+        renderFrame(GPUApp, scene);
+      }
+
+      main();
+
+    </script>
+  </body>
+</html>
