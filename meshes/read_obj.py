@@ -2,9 +2,9 @@
 
 import json
 
-SCALE = 0.2
+SCALE = 1
 
-Y_OFFSET = 0.32
+Y_OFFSET = 0.01
 
 def read_file(path, out):
     dict_data = {'positions': [], 'indices': []}
@@ -25,5 +25,5 @@ def read_file(path, out):
 
 
 if __name__ == "__main__":
-    read_file('penguin.obj', 'penguin.json')
+    read_file('cow.obj', 'cow.json')
 

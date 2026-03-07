@@ -11,4 +11,4 @@ You can render this in your browser. You need to create a local server to be abl
 
 ## References
 - [Paper url](https://research.nvidia.com/publication/2013-07_fast-parallel-construction-high-quality-bounding-volume-hierarchies)
-- Some meshes from [odedstein-meshes: A Computer Graphics Example Mesh Repository](odedstein.com/meshes)
+- Some meshes from [odedstein-meshes: A Computer Graphics Example Mesh Repository](https://odedstein.com/meshes/)
