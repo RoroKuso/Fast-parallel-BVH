@@ -58,8 +58,6 @@ fn main(
         let global_bin_start = offsets[(group_id.x * 16u) + bin];
         let final_destination = global_bin_start + local_offsets[tid];
         sortedKeys[final_destination] = keys[index];
-        // sortedKeys[index] = keys[index];
-        // sortedKeys[index].triangleIndex = 9999u;
     }
 
 }

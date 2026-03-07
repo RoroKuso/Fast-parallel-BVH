@@ -8,7 +8,80 @@
   </style>
   <head>
     <meta charset="utf-8">
-    <title>CSC-52084-EP - Assignment 4 - Lighting and Reflectance in WebGPU - Solution</title>
+    <title>Fast parallel bvh</title>
+
+    <style type="text/css">
+      .image-grid-2x3 {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr); 
+        gap: 10px; 
+        max-width: 900px; 
+        margin: 0 auto; 
+      }
+
+      .image-grid-2x3 img {
+        width: 100%; 
+        height: auto; 
+        display: block; 
+      }
+
+      .image-grid-2x4 {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr); 
+        gap: 10px; 
+        max-width: 900px; 
+        margin: 0 auto; 
+      }
+
+      .image-grid-2x4 img {
+        width: 100%; 
+        height: auto; 
+        display: block; 
+      }
+
+      .row-label {
+        grid-column: 1 / -1;
+        text-align: center;
+        font-weight: bold;
+        font-size: 1.1em;
+        margin-top: 15px;
+        margin-bottom: 5px;
+        color: #333;
+      }
+
+      .featured-grid {
+        display: grid;
+        grid-template-columns: 1fr 1.5fr; 
+        gap: 20px; 
+        max-width: 900px; 
+        margin: 30px auto; 
+      }
+
+      .grid-block {
+        display: flex;
+        flex-direction: column;
+      }
+
+      .big-block {
+        grid-row: span 2; 
+      }
+
+      .featured-grid img {
+        width: 100%; 
+        height: 100%; 
+        object-fit: cover; 
+        border-radius: 6px; 
+        border: 1px solid #ddd;
+      }
+
+      .img-label {
+        text-align: center;
+        font-weight: bold;
+        font-size: 1em;
+        margin-bottom: 8px;
+        color: #333;
+      }
+    </style>
   </head>
   <body style="margin-left:20%; margin-right:20%; padding:0">
     <div style="text-align:center;">
@@ -22,8 +95,41 @@
       <label for="animateCheckbox">Animate</label>
       <input type="checkbox" id="showBVHCheckbox">
       <label for="showBVHCheckbox">Show BVH</label>
+      <input type="checkbox" id="optimizeBVHCheckbox" checked>
+      <label for="optimizeBVHCheckbox">Optimize BVH</label>
+      <input type="checkbox" id="heatmapCheckbox">
+      <label for="heatmapCheckbox">Show heatmap (traversal cost)</label>
+      <br /><br />
+      <label for="meshSelector"><strong>Select Mesh: </strong></label>
+      <select id="meshSelector">
+        <option value="ram">Ram mesh</option>
+        <option value="hand">Hand mesh(102k triangles)</option>
+        <option value="armadillo">Armadillo mesh(29k triangles)</option>
+        <option value="cat-low">Cat mesh</option>
+        <option value="cow">Cow mesh(800k triangle)</option>
+        <option value="penguin">Penguin mesh(6k triangles)</option>
+        <option value="chaos">Chaos mesh (50k triangles)</option>
+        <option value="cube">Cube primitive</option>
+        <option value="sphere">Sphere primitive</option>
+      </select>
+      <br /><br />
+
+      <strong><span id="perfCounter" style="color: red; font-size: 1.2em;">MRays/s: calculating...</span></strong>
       <br />
+      <strong><span id="sahCounter" style="color: blue; font-size: 1.2em;">SAH: calculating...</span></strong>
+      <br /><br />
       <table style="margin:auto;">
+        <tr>
+          <td style="text-align:right;">
+            Lights scale:
+          </td>
+          <td>
+            <input type="range" min="0" max="5" step="0.01" id="light_scale_slider">
+          </td>
+          <td>
+            <span id="light_scale_label">0.0</span>
+          <td>
+        </tr>
         <tr>
           <td style="text-align:right;">
             Albedo:
@@ -56,6 +162,204 @@
         </tr>
       </table>
       </p>
+    
+
+
+    <div style="text-align:left; margin-top: 60px; font-family: Arial, sans-serif; line-height: 1.6; max-width: 1300px; margin-left: auto; margin-right: auto; padding-bottom: 100px;">
+        
+        <h1 style="text-align: center; border-bottom: 2px solid #ccc; padding-bottom: 10px;">Implementation of Fast Parallel Construction of High-Quality Bounding Volume Hierarchies</h1>
+        
+        <h3>How to run:</h3>
+        <ul>
+            <li>Start local server</li>
+            <li>Open index.html</li>
+        </ul>
+
+        <h3>Box parameters:</h3>
+        <ul>
+            <li><strong>Ray-traced shadows:</strong> to show the shadows with RT</li>
+            <li><strong>Animate:</strong> stop movement (here only light)</li>
+            <li><strong>Show BVH:</strong> displays the global wireframe of the BVH when RT is on. Show the wireframe of all triangles if RT is off.</li>
+            <li><strong>Optimize BVH:</strong> Uncheck to use initial BVH</li>
+            <li><strong>Show heatmap:</strong> show the cost of traversal for every pixel/ray</li>
+        </ul>
+
+        <h3>Value parameters:</h3>
+        <ul>
+            <li><strong>Lights scale:</strong> scales the positions, targets and intensity of the lights. Useful when switching to another mesh.</li>
+        </ul>
+
+        <p>The goal of the paper is to improve an initial BVH. Improving a BVH usually means to optimize a specific metric. Here we will look at the number of rays we can shoot for one second, the SAH: the surface area heuristic and the number of box traversals done through the BVH before stopping. The SAH heuristic tells how much area each node of the BVH takes. The aim is to have a lower SAH since it means we cover the same mesh, with smaller bounding boxes. Having smaller bounding boxes for the nodes of the BVH leads to less overlap, which is good for ray tracing. The paper gives a method to optimize a given BVH, by changing the order of some internal nodes and the corresponding bounding boxes.</p>
+
+        <br>
+        <p>I tried to implement as much as possible from the paper, at least the most relevant components.</p>
+        
+        <br>
+        <p>Also, it is important to note that the paper used CUDA for its own implementation. While most of the paper can be implemented in WebGPU in the same way, there are some differences which require some workaround.</p>
+
+        <br>
+        <p>The method described in the paper is as followed:</p>
+        <ul>
+            <li>(Optional) Triangle splitting</li>
+            <li>Initial BVH construction</li>
+            <li>Optimization of the BVH</li>
+            <li>Post processing</li>
+        </ul>
+
+        <p>In my implementation, I focused on the initial BVH construction and its optimization, which I will describe with more details.</p>
+
+        <h3>Triangle splitting</h3>
+        <p>Triangle splitting is an important topic in ray tracing. This paper is not about triangle splitting but it offers a method to do it. The reasoning for the triangle splitting heuristic is based on how it might impact the initial BVH. I did not implement any splitting in this project.</p>
+
+        <h3>Initial BVH construction</h3>
+        <p>For the initial BVH, the paper uses the one described by the following paper: <em>KARRAS, T. 2012. Maximizing parallelism in the construction of BVHs, octrees, and k-d trees.</em></p>
+        <p>The paper describes how to build a BVH on the GPU, using a radix tree.</p>
+        
+        <br>
+        <p>The steps to construct the initial BVH:</p>
+        <ul>
+            <li>Generate Morton code</li>
+            <li>Sort the keys using radix tree</li>
+            <li>Create radix tree from the sorted keys</li>
+        </ul>
+
+        <p>To generate the morton code of each triangles I used multiple shaders. I chose to construct 30 bits morton codes (as opposed to the 60 bits in the paper) because I limited myself to using WebGPU u32 type. To compute the morton code, it is necessary to know the boundary of the scene so that we can normalize coordinates. The first shader reads the list of triangles and computes their AABB bounding boxes. It uses workgroup shared memory to collect the AABB of groups of triangles. Once all AABBs are computed, another pipeline is used to find the global AABB bounding box of the scene. To do that we do multiple passes until we reach a workgroup of size 1, which contains the global AABB. What happens is that each workgroup processes a batch of triangles and finds the min/max AABB among them. Then we gather all the results of each group and process them again until we find the global AABB. The corresponding shader is <strong>global_aabb.wgsl</strong> and we build 2 pipelines from it. The one to gather the AABB of every triangle (<strong>trianglePipeline</strong>), and the one to find the min/max AABB among them (<strong>aabbPipeline</strong>). When this is done, we can normalize the triangles. For that, we compute their centroids and normalize them with the global AABB. We also compute their morton code in a common shader (<strong>mortonCode.wgsl</strong>). This shader finds the 30 bits sequence of each normalized triangle’s centroid.</p>
+        <p>To understand how to go from a point to a 30 bits sequence, we need to do some maths. The shader functions that do the math are expandBits() and morton3D() but it is hard to tell what they do at first sight because of all the bit operations.</p>
+        <p><strong>Insert math here (todo)</strong></p>
+
+        <br>
+        <p>Once we have the 30 bits keys, we need to sort them using radix sort. This is done through multiple shaders. The first step is to compute an histogram (<strong>radixSort_histogram.wgsl</strong>). This is necessary for radix sort because it uses keys that have lexicographic order. Since we are using bit sequences, this is a property that we have. We look at the 30 bits (32 using u32) in successive sequences of 4 bits. For each 4 bit sequence we create “bins”. Those bins store the number of triangles that share their value. Since we consider 4 bits, we have 2^4=16 possibilities, hence 16 bins. To fill the bin, we go through the corresponding 4 bit sequence of each triangle, and look at one of the 16 possibilities. We add +1 to the corresponding bin. This allows later to compute offsets. The output of the histogram pipeline is an array that contains the triangle count for every bin. The second step is to compute the offset of each bin. We do that because there might be multiple triangles in one bin. So we need to offset the bins so that we have the correct space. We use another shader (<strong>radixSort_offset.wgsl</strong>). It computes the offset for each bin so that we can later know at which bin index to place sorted triangles. Even though it is a shader, I intentionally made it sequential by forcing a workgroup of size 1. The first reason is that it was simpler to implement. It is possible to make use of parallelization to find the offsets, but I chose not to do it. The second is to not move the buffers from GPU to CPU then to GPU again. Since we have a shader, the memory is not moved which saves time. The third step is to put triangles at the correct indexes. Since we know the offset of each bin, we know where to place the triangles. However we have to be careful about the order of the triangles in each bin. Otherwise the sort might not be stable. Being stable means we want the triangles to always keep the order they had originally in case of equality (i.e same bin). To do that, we only allow thread 0 to compute the local offset of the triangles corresponding to its workgroup. It loops over those triangles iteratively, computes the local offset and updates the local count of the corresponding bin (adding +1). Since the order is always the same (looping from thread's 0 triangle to thread's &lt;workgroup size&gt; triangle) the sort becomes stable. Then, all the threads can move their corresponding triangle to the correct position in the final array. This third step is done with the shader <strong>radixSort_placeTriangles.wgsl</strong>.</p>
+
+        <br>
+        <p>After sorting the 30 bit morton codes, we can build the initial BVH. As described in Karras 2012 paper, this BVH is the radix tree of the sorted morton codes. The tree is built by finding split positions in the sorted keys ranges. The leaves are the morton codes. A range is split into 2 subranges at the key (going from left to right, in ascending order of the keys) that has the first differentiating bit. That way, each internal node corresponds to the longest prefix of its corresponding subtree. The method for building the radix tree is bottom up, it starts from the leaves, then goes up, finds split positions and builds internal nodes. This is also done in parallel in a shader, which makes it very fast to build. We use 2 shaders. One to build the tree structure, and another to fill the nodes with their corresponding AABB.</p>
+
+        <h3>Optimization of the BVH</h3>
+        <p>This is the second main part of my implementation. To optimize the initial BVH, the method presented is to look at treelets: subtrees with fixed number of leaves(here 7), and re-arrange the internal nodes of those subtrees such that the AABB bounding boxes are reduced compared to the previous configuration.</p>
+
+        <h3>Implementation details</h3>
+        <p>To make the main file more easy to read, I have put shaders in their own .wgsl file. For them to be loaded, it is necessary to launch a local server, through python or VSCode’s Live Server extension for example.</p>
+        <br>
+        <p>Because the scenes I used are not animated (the main mesh does not move) I only compute the BVH on the first frame to avoid computing it all the time. I keep track of the GPUApp.countFrame variable. The rendering pipeline only computes the BVH when this variable is set to 0. This allows us to force updates when necessary (e.g when checking a box that changes the BVH).</p>
+        <br>
+        <p>I use multiple shader passes in the main loop. This is necessary for the shaders for which one pass for a specific workgroup size don’t give the final output, like finding the global AABB among the triangles. For one pass, each workgroup computes its local AABB. Then next passes to reduce the number of AABBs until the last one is necessarily the global one. We stop when the workgroup count reaches 1. We start with many workgroups, and gather the results until one group remains. In <strong>renderFrame()</strong> this is done by a while loop that continues as long as there are more than 1 group working.</p>
+        <p>This method is also used for radix sort. Since we sort the 32 bits code by looking sequentially at 4 bit sequences, we need 32 / 4 = 8 passes to sort all triangles. Each pass is composed of 3 pipelines: computing the histogram, the offsets and placing the triangles at their final position. The output of the first pass (ordered keys by the first 4 bits) is used for the second pass an so on. It allows to keep the orders of the triangles.</p>
+
+        <br>
+        <p>Originally, the scene was a box with the mesh inside it. I removed all wall for visualization purposes, but it still possible to add them by modifying <strong>createScene()</strong> and adjust the scaling to update their positions depending on the mesh.</p>
+
+        <h3>Issues/Problems</h3>
+        <p>One issue faced is that the implementation mentioned in the paper relies on CUDA features not available to me in WebGPU. This appears at the optimization step, when looking at treelets in parallel. Each thread focuses on one node of the BVH as a root, and builds a treelet. The issue is that different threads overlap, and updating the AABB of one treelet’s node, impacts the logic of the other thread’s treelet optimization. The paper makes it possible in a single pass because a parent node can wait until its children are done and have their new AABB by discarding the previous values. But in WebGPU, we have restrictions and barriers on global memory and I could not handle it as mentioned in the paper, like a node waiting for the entire subtree to finish being computed in other threads and flushing its own memory until then.</p>
+        <br>
+        <p>Instead, I used multiple passes on the CPU side. I try to do enough passes so that all the nodes get updated. This approach is also bottom-up since children need to be processed before the parent, so a thread that does not have its children ready does nothing for the current pass.</p>
+
+        <h3>Results</h3>
+        <p>Depending on the type of mesh, some metrics do not change much when comparing with/without optimization. For example, on good meshes that can be found online, the fps and number of rays per second do not vary a lot when optimizing. However, on more messy meshes (e.g chaos mesh), the optimization leads to way better speed performances. Overall, for any mesh, the optimization allows to reduce the SAH (surface area heuristic). The performance also depends on the position of the camera. When looking at a surface from up close, using the optimized BVH yields better FPS and rays per second.</p>
+        
+        <div class="image-grid-2x3">
+        <div class="row-label" style="margin-bottom: 0px;">Unoptimized BVH heatmap (penguin mesh)</div>
+          <img src="rapport/penguin_heat/penguin_heat_ini_1.png" alt="Image 1">
+          <img src="rapport/penguin_heat/penguin_heat_ini_2.png" alt="Image 2">
+          <img src="rapport/penguin_heat/penguin_heat_ini_3.png" alt="Image 3">
+          <img src="rapport/penguin_heat/penguin_heat_opti_1.png" alt="Image 4">
+          <img src="rapport/penguin_heat/penguin_heat_opti_2.png" alt="Image 5">
+          <img src="rapport/penguin_heat/penguin_heat_opti_3.png" alt="Image 6">
+          <div class="row-label" style="margin-top: 0px;">Optimized BVH heatmap (penguin mesh)</div>
+        </div>
+
+        <p>Here we show the heatmap of the penguin mesh. High red value means more volumes reached by the ray. We observe the improvement of the optimized BVH that overall takes less iterations to traverse.</p>
+
+        <div class="image-grid-2x3">
+        <div class="row-label" style="margin-bottom: 0px;">Unoptimized BVH heatmap (hand mesh)</div>
+          <img src="rapport/hand_heat/hand_heat_ini_1.png" alt="Image 1">
+          <img src="rapport/hand_heat/hand_heat_ini_2.png" alt="Image 2">
+          <img src="rapport/hand_heat/hand_heat_ini_3.png" alt="Image 3">
+          <img src="rapport/hand_heat/hand_heat_opti_1.png" alt="Image 4">
+          <img src="rapport/hand_heat/hand_heat_opti_2.png" alt="Image 5">
+          <img src="rapport/hand_heat/hand_heat_opti_3.png" alt="Image 6">
+          <div class="row-label" style="margin-top: 0px;">Optimized BVH heatmap (hand mesh)</div>
+        </div>
+
+        <p>We make the same obsevations for the hand mesh. However, we see that the traversal steps is not as continuous after optimization. On the leftmost image, the unoptimized looks smoother, while there are jumps after optimization. But what mainly matters is the number of volumes reached by the ray.</p>
+
+        <div class="image-grid-2x4">
+        <div class="row-label" style="margin-bottom: 0px;">Unoptimized BVH heatmap (cat mesh)</div>
+          <img src="rapport/cat_heat/cat_heat_ini_1.png" alt="Image 1">
+          <img src="rapport/cat_heat/cat_heat_ini_2.png" alt="Image 2">
+          <img src="rapport/cat_heat/cat_heat_ini_3.png" alt="Image 3">
+          <img src="rapport/cat_heat/cat_heat_ini_4.png" alt="Image 4">
+          <img src="rapport/cat_heat/cat_heat_opti_1.png" alt="Image 5">
+          <img src="rapport/cat_heat/cat_heat_opti_2.png" alt="Image 6">
+          <img src="rapport/cat_heat/cat_heat_opti_3.png" alt="Image 7">
+          <img src="rapport/cat_heat/cat_heat_opti_4.png" alt="Image 8">
+          <div class="row-label" style="margin-top: 0px;">Optimized BVH heatmap (cat mesh)</div>
+        </div>
+
+        We notice that the heatmap is not better after optimization depending on where the camera is. In the last example, the front of the mesh(leftmost image) is better for the initial BVH. But overall the optimized BVH is better, since its maximum values are less than the maximum values of the initial BVH.
+
+        <div class="featured-grid">
+          <div class="grid-block big-block">
+            <div class="img-label">Cow mesh</div>
+            <img src="rapport/cow_stats/cow.png" alt="Big left image">
+          </div>
+
+          <div class="grid-block">
+            <div class="img-label">Performances (unoptimized)</div>
+            <img src="rapport/cow_stats/cow_stats_ini.png" alt="Top right image">
+          </div>
+
+          <div class="grid-block">
+            <div class="img-label">Performances (optimized)</div>
+            <img src="rapport/cow_stats/cow_stats_opti.png" alt="Bottom right image">
+          </div>
+
+        </div>
+
+        Depending on the camera position, we can observe better performances for the optimized BVH. The more triangles there are on screen, the bigger the gap in performances. We also notice how the SAH is lower of the optimized BVh, which is good, we managed to reduce the bounding volume of internal nodes.
+
+        <div class="featured-grid">
+          <div class="grid-block big-block">
+            <div class="img-label">Chaotic mesh</div>
+            <img src="rapport/chaos_stats/chaos.png" alt="Big left image">
+          </div>
+
+          <div class="grid-block">
+            <div class="img-label">Performances (unoptimized)</div>
+            <img src="rapport/chaos_stats/chaos_stats_ini.png" alt="Top right image">
+          </div>
+
+          <div class="grid-block">
+            <div class="img-label">Performances (optimized)</div>
+            <img src="rapport/chaos_stats/chaos_stats_opti.png" alt="Bottom right image">
+          </div>
+        </div>
+
+        To better illustrate the gain in performances, we can look at a chaotic mesh, composed of random triangles inside a cube. The performance gain is particularily high here. The performances are better improved on such chaotic meshes, because there is more work possible to improve the BVH. When the mesh is of high quality, we don't get as much boost in performances.
+
+        <div class="featured-grid">
+          <div class="grid-block big-block">
+            <div class="img-label">Ram mesh</div>
+            <img src="rapport/ram_sah/ram.png" alt="Big left image">
+          </div>
+
+          <div class="grid-block">
+            <div class="img-label">Performances (unoptimized)</div>
+            <img src="rapport/ram_sah/sah_ini.png" alt="Top right image">
+          </div>
+
+          <div class="grid-block">
+            <div class="img-label">Performances (optimized)</div>
+            <img src="rapport/ram_sah/sah_opti.png" alt="Bottom right image">
+          </div>
+        </div>
+
+        <h3>References</h3>
+        <ul>
+            <li>Karras 2013, Fast Parallel Construction of High-Quality Bounding Volume Hierarchies</li>
+            <li>Some meshes from https://odedstein.com/meshes/</li>
+        </ul>
+
+
+      </div>
     </div>
     <script>
       const roughnessSlider = document.getElementById("roughness_slider");
@@ -74,6 +378,15 @@
 
       metalnessSlider.addEventListener("input", () => {
         metalnessLabel.textContent = metalnessSlider.value;
+      });
+
+      const lightScaleSlider = document.getElementById("light_scale_slider");
+      const lightScaleLabel = document.getElementById("light_scale_label");
+
+      lightScaleLabel.textContent = lightScaleSlider.value;
+
+      lightScaleSlider.addEventListener("input", () => {
+        lightScaleLabel.textContent = lightScaleSlider.value;
       });
     </script>
 
@@ -111,7 +424,6 @@
       }
 
       // Minimal 4x4 Matrix implementaton, to be used for the Model-View-Projection matrix
-
       function mat4Identity() {
         return new Float32Array([
           1, 0, 0, 0,
@@ -302,7 +614,6 @@
       //-----------------------------------------------------------------------
       // Primitives
       //-----------------------------------------------------------------------
-
       function createQuad(origin, edge0, edge1) {
         const a = vec3Add(origin, edge0);
         const b = vec3Add(a, edge1);
@@ -420,9 +731,38 @@
         return mesh;
       }
 
-      async function createRam() {
-        const ramData = await loadJSONMesh('meshes/penguin.json');
+      function createChaosMesh(numTriangles) {
+        const positions = [];
+        const normals = [];
+        const indices = [];
 
+        for (let i = 0; i < numTriangles; i++) {
+          const cx = (Math.random() - 0.5) * 4.0;
+          const cy = (Math.random() - 0.5) * 4.0 + 1.0;
+          const cz = (Math.random() - 0.5) * 4.0;
+
+          const scale = Math.random() * 0.8 + 0.01;
+          const p0 = [cx + (Math.random()-0.5) * scale, cy + (Math.random()-0.5) * scale, cz + (Math.random()-0.5) * scale];
+          const p1 = [cx + (Math.random()-0.5) * scale, cy + (Math.random()-0.5) * scale, cz + (Math.random()-0.5) * scale];
+          const p2 = [cx + (Math.random()-0.5) * scale, cy + (Math.random()-0.5) * scale, cz + (Math.random()-0.5) * scale];
+
+          positions.push(...p0, ...p1, ...p2);
+          normals.push(0,1,0, 0,1,0, 0,1,0); 
+          indices.push(i*3, i*3+1, i*3+2);
+        }
+
+        const mesh = {
+          positions: new Float32Array(positions),
+          normals: new Float32Array(normals),
+          indices: new Uint32Array(indices)
+        };
+        computeNormals(mesh);
+        return mesh;
+      }
+
+      // Used to load a mesh from a file (list of vertices positions, and triangle indices)
+      async function createMeshFromFile(meshType) {
+        const ramData = await loadJSONMesh(`meshes/${meshType}.json`);
         const mesh = {
           positions: new Float32Array(ramData.positions),
           normals: new Float32Array(ramData.positions),
@@ -583,7 +923,7 @@
 
       async function debugLogBounds(GPUApp, buffer) {
         const readBuffer = GPUApp.device.createBuffer({
-          size: 32, // 8 floats * 4 bytes
+          size: 32, // = 8 floats * 4 bytes
           usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
         });
 
@@ -592,7 +932,6 @@
         commandEncoder.copyBufferToBuffer(buffer, 0, readBuffer, 0, 32);
         GPUApp.device.queue.submit([commandEncoder.finish()]);
 
-        // Map and read
         await readBuffer.mapAsync(GPUMapMode.READ);
         const range = readBuffer.getMappedRange();
         const floats = new Float32Array(range);
@@ -624,12 +963,12 @@
         let isSorted = true;
         let errorCount = 0;
 
-        console.log("--- Radix sort debug ---");
+        console.log("Radix sort debug");
         
-        // print the first 10 elements
+        // print the first 10 elements just to see if sorted and the id of triangles
         const limit = Math.min(10, triangleCount);
         for (let i = 0; i < limit; i++) {
-          console.log(`Sorted Slot ${i}: Morton code = ${data[i * 2]}, Triangle ID = ${data[i * 2 + 1]}`);
+          console.log(`Sorted slot ${i}: Morton code = ${data[i * 2]}, triangle ID = ${data[i * 2 + 1]}`);
         }
         for (let i = 0; i < triangleCount - 1; i++) {
           const currentCode = data[i * 2];
@@ -637,7 +976,7 @@
 
           if (currentCode > nextCode) {
             if (isSorted) {
-              console.error(`🚨 Sort failed at slot ${i}! Code ${currentCode} is bigger than ${nextCode}.`);
+              console.error(`Sort failed at ${i}. Code ${currentCode} is bigger than ${nextCode}.`);
             }
             isSorted = false;
             errorCount++;
@@ -678,17 +1017,18 @@
       async function createScene(camAspect) {
         const scene = {};
         const s = 0.5;
+        scene.s = s;
         scene.camera =  createCamera(camAspect);
         scene.camera.target = [0.0, s, 0.0];
         scene.camera.radius = 4.0*s;
         
         // Lighting Env.
         const tgt = [0.0, s, 0.0];
-        const ang = 0.3;
-        var rotatingLight = { position: [1.8*s, 1.8*s, 1.8*s], intensity: 0.8, color: [1.0, 1.0, 1.0], spot: tgt, angle: ang, useRaytracedShadows: true};
-        var keyLight = { position: [-0.75*s, 1.5*s, 1.5*s], intensity: 1.5, color: [1.0, 1.0, 1.0], spot: tgt, angle: ang, useRaytracedShadows: true};
-        var fillLight = { position: [0.75*s, 0.5*s, 1.5*s], intensity: 2.5, color: [0.0, 0.2, 0.8], spot: tgt, angle: ang, useRaytracedShadows: true};
-        var backLight = { position: [-0.75*s, 0.5*s, -0.75*s], intensity: 0.8, color: [0.7, 0.3, 0.0], spot: tgt, angle: ang, useRaytracedShadows: true};
+        const ang = 0.1;
+        var rotatingLight = { position: [1.8*s, 1.8*s, 1.8*s], intensity: 6.0, color: [1.0, 1.0, 1.0], spot: tgt, angle: ang, useRaytracedShadows: true};
+        var keyLight = { position: [-2.75*s, 1.5*s, 2*s], intensity: 3, color: [1.0, 1.0, 1.0], spot: tgt, angle: ang, useRaytracedShadows: true};
+        var fillLight = { position: [2.75*s, 0.5*s, 2*s], intensity: 3, color: [0.0, 0.2, 0.8], spot: tgt, angle: ang, useRaytracedShadows: true};
+        var backLight = { position: [-0.75*s, 0.5*s, -2.75*s], intensity: 0.8, color: [0.7, 0.3, 0.0], spot: tgt, angle: ang, useRaytracedShadows: true};
         scene.lightSources = [keyLight, fillLight, backLight, rotatingLight];
         
         // Materials
@@ -699,7 +1039,8 @@
         scene.materials = [greyMat, redMat, greenMat, mainMat];
         
         // Meshes
-        var floorMesh = createQuad ([-s, 0.0, -s], [0.0, 0.0, 2.0*s], [2.0*s, 0.0, 0.0]); 
+        const floor_s = 20.0; // ajdusted because some meshes are bigger
+        var floorMesh = createQuad ([-floor_s, 0.0, -floor_s], [0.0, 0.0, 2.0*floor_s], [2.0*floor_s, 0.0, 0.0]); 
         floorMesh.materialIndex = 0;
         var ceilingMesh = createQuad ([-s, 2.0*s, -s], [2.0*s, 0.0, 0.0], [0.0, 0.0, 2.0*s]); 
         ceilingMesh.materialIndex = 0;
@@ -709,9 +1050,10 @@
         leftWallMesh.materialIndex = 1;
         var rightWallMesh = createQuad ([s, 0.0, -s], [0.0, 0.0, 2.0*s], [0.0, 2.0*s, 0.0]); 
         rightWallMesh.materialIndex = 2;
-        var mainMesh = await createRam(); 
+        var mainMesh = await createMeshFromFile("ram"); // by default, show ram mesh
+
         mainMesh.materialIndex = 3;
-        // scene.meshes = [floorMesh, ceilingMesh, backWallMesh, leftWallMesh, rightWallMesh, mainMesh];
+        // scene.meshes = [floorMesh, ceilingMesh, backWallMesh, leftWallMesh, rightWallMesh, mainMesh]; 
         scene.meshes = [floorMesh, mainMesh];
         scene.time = 0;
 
@@ -811,12 +1153,15 @@
           pass1Count: 0,
           countFrame: 0,
           numSortWorkgroups: 0,
+          framesSinceBVHChecked: 0,
+          lastPerfTime: performance.now(),
+          framesForPerf: 0,
           // -----------------------------------------------------------------
 
           // Depth map used to store per-pixel depth (Z-Buffer)
           depthTexture: {},
           // aligned buffer for Camera, light and material uniforms
-          uniformData : new Float32Array(94),
+          uniformData : new Float32Array(96),
         };
         GPUApp.canvas = document.querySelector("canvas"),
         GPUApp.adapter = await navigator.gpu.requestAdapter();
@@ -873,7 +1218,6 @@
         var positionsOffset = 0;
         var normalsOffset = 0;
         var indicesOffset = 0;
-        // var mainIndicesOffset = 0;
 
         for (var i = 0; i < meshes.length; i++) {
           var m = meshes[i];
@@ -888,11 +1232,7 @@
           M[meshOffset+2] = m.indices.length/3;
           indicesOffset += m.indices.length;
           M[meshOffset+3] = m.materialIndex;
-          // if (i < meshes.length - 1) {
-          //   mainIndicesOffset += m.indices.length;
-          // }
         }
-        // console.log("offset: ", mainIndicesOffset);
 
         // ------- BVH stuff -------
         // the points of triangles in order [p0_0, p0_1, p0_2, p1_0, p1_1, p1_2, ...]
@@ -928,7 +1268,7 @@
         }
 
         const triangleBuffer = GPUApp.device.createBuffer({
-          label: "Primitive Buffer",
+          label: "Primitive buffer",
           size: buffer_size,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, 
         });
@@ -1180,7 +1520,7 @@
           layout: GPUApp.trianglePipeline.getBindGroupLayout(0),
           entries: [
             { binding: 0, resource: { buffer: GPUApp.meshBuffers.triangleBuffer } },
-            // { binding: 1, resource: { buffer: GPUApp.meshBuffers.bufferB } },
+            // { binding: 1, resource: { buffer: GPUApp.meshBuffers.bufferB } }, // not needed by reduce_traingles
             { binding: 2, resource: { buffer: GPUApp.meshBuffers.bufferA } }
           ]
         });
@@ -1188,7 +1528,7 @@
         GPUApp.bindGroupLoop = GPUApp.device.createBindGroup({
           layout: GPUApp.aabbPipeline.getBindGroupLayout(0),
           entries: [
-            // { binding: 0, resource: { buffer: GPUApp.meshBuffers.triangleBuffer } },
+            // { binding: 0, resource: { buffer: GPUApp.meshBuffers.triangleBuffer } }, // not needed by reduce_aabbs
             { binding: 1, resource: { buffer: GPUApp.meshBuffers.bufferA } },
             { binding: 2, resource: { buffer: GPUApp.meshBuffers.bufferB } } 
           ]
@@ -1214,13 +1554,12 @@
           layout: GPUApp.mortonPipeline.getBindGroupLayout(0),
           entries: [
             { binding: 0, resource: { buffer: GPUApp.meshBuffers.triangleBuffer } },
-            // { binding: 1, resource: { buffer: GPUApp.wireframeBuffer } },
             { binding: 1, resource: { buffer: GPUApp.aabbStagingBuffer } },
             { binding: 2, resource: { buffer: GPUApp.mortonBufferA } }
           ]
         });      
 
-        
+        // Used for sorting codes
         let pingBuffer = GPUApp.mortonBufferA;
         let pongBuffer = GPUApp.mortonBufferB;
         for (let i = 0; i < 8; i++) { // creating all bind groups beforehand
@@ -1715,13 +2054,66 @@
           const linearRgb = srgbVec3ToLinear(srgb);  
           material.albedo = linearRgb;
         });
+
+        // Select mesh
+        const meshSelector = document.getElementById("meshSelector");
+        meshSelector.addEventListener("change", async (e) => {
+          const meshType = e.target.value;
+          let newMainMesh;
+          
+          document.getElementById("perfCounter").textContent = "MRays/s: Loading mesh...";
+          
+          if (meshType === "chaos") {
+              newMainMesh = createChaosMesh(50000);
+          } else if (meshType === "cube") {
+              newMainMesh = createCube(1.0);
+          } else if (meshType === "sphere") {
+              newMainMesh = createSphere(1.0, 32, 32);
+          } else {
+              newMainMesh = await createMeshFromFile(meshType);
+          }
+
+          newMainMesh.materialIndex = 3;
+          scene.meshes[scene.meshes.length - 1] = newMainMesh;
+
+          GPUApp.shiftBuffers = [];
+          GPUApp.histogramBindGroups = [];
+          GPUApp.placeBindGroups = [];
+
+          initGPUBuffers(GPUApp, scene);
+
+          GPUApp.countFrame = 0;
+        });
+
+        // select light scale
+        var light_scale = 0.5;
+        const lightScaleSlider = document.getElementById("light_scale_slider");
+        lightScaleSlider.value = light_scale;
+
+        lightScaleSlider.addEventListener("input", () => {
+          light_scale = parseFloat (lightScaleSlider.value); 
+          const s = light_scale;
+          const tgt = [0.0, s, 0.0];
+          const ang = 0.1;
+          var rotatingLight = { position: [1.8*s, 1.8*s, 1.8*s], intensity: 3+6.0*s*s, color: [1.0, 1.0, 1.0], spot: tgt, angle: ang, useRaytracedShadows: true};
+          var keyLight = { position: [-2.75*s, 1.5*s, 2*s], intensity: 3+6*s*s, color: [1.0, 1.0, 1.0], spot: tgt, angle: ang, useRaytracedShadows: true};
+          var fillLight = { position: [2.75*s, 0.5*s, 2*s], intensity: 3+6*s*s, color: [0.0, 0.2, 0.8], spot: tgt, angle: ang, useRaytracedShadows: true};
+          var backLight = { position: [-0.75*s, 0.5*s, -2.75*s], intensity: 3+5*s*s, color: [0.7, 0.3, 0.0], spot: tgt, angle: ang, useRaytracedShadows: true};
+          const lightSources = [keyLight, fillLight, backLight, rotatingLight];
+          scene.lightSources = lightSources;
+          scene.s = s;
+          updateLightSourceBuffer(GPUApp, scene.lightSources);
+        });
+
+        const lightScaleLabel = document.getElementById("light_scale_label");
+        lightScaleLabel.textContent = light_scale.toFixed(2);
       }
 
       function animate(scene, time) {
         scene.time = time;
         var t = time * 0.05;
         const angle = t/40.0;
-        scene.lightSources[scene.lightSources.length-1].position = [0.5*Math.cos (angle), 0.9, 0.5*Math.sin (angle)];
+        scene.lightSources[scene.lightSources.length-1].position = [0.5*Math.cos (angle), 1 + 2*scene.s, 0.5*Math.sin (angle)];
       }
 
       function updateUniforms(GPUApp, scene) {
@@ -1739,6 +2131,7 @@
         GPUApp.uniformData[85] = scene.lightSources.length;
         GPUApp.uniformData[86] = document.getElementById("showBVHCheckbox").checked ? 1 : 0;
         GPUApp.uniformData[87] = GPUApp.triangleCount; // num leaves
+        GPUApp.uniformData[88] = document.getElementById("heatmapCheckbox").checked ? 1 : 0;
 
         GPUApp.device.queue.writeBuffer(
           GPUApp.uniformBuffer,
@@ -1763,9 +2156,64 @@
         );
       }
 
+      async function updateSAHCost(GPUApp) {
+        document.getElementById("sahCounter").textContent = "SAH: calculating...";
+        
+        const numNodes = GPUApp.triangleCount * 2 - 1;
+        const treeNodeSize = 48; // 48 bytes per TreeNode
+        const bufferSize = numNodes * treeNodeSize;
+
+        const readBuffer = GPUApp.device.createBuffer({
+          size: bufferSize,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+        });
+
+        const commandEncoder = GPUApp.device.createCommandEncoder();
+        commandEncoder.copyBufferToBuffer(GPUApp.treeBuffer, 0, readBuffer, 0, bufferSize);
+        GPUApp.device.queue.submit([commandEncoder.finish()]);
+
+        await readBuffer.mapAsync(GPUMapMode.READ);
+        const arrayBuffer = readBuffer.getMappedRange();
+        const dataView = new DataView(arrayBuffer);
+
+        let totalSAH = 0;
+
+        // Loop through all internal nodes and leaves to sum the surface area
+        for (let i = 0; i < numNodes; i++) {
+          const offset = i * treeNodeSize;
+          
+          // aabbMin(bytes 16, 20, 24)
+          const minX = dataView.getFloat32(offset + 16, true);
+          const minY = dataView.getFloat32(offset + 20, true);
+          const minZ = dataView.getFloat32(offset + 24, true);
+          
+          // aabbMax(bytes 32, 36, 40)
+          const maxX = dataView.getFloat32(offset + 32, true);
+          const maxY = dataView.getFloat32(offset + 36, true);
+          const maxZ = dataView.getFloat32(offset + 40, true);
+
+          const dx = Math.max(0, maxX - minX);
+          const dy = Math.max(0, maxY - minY);
+          const dz = Math.max(0, maxZ - minZ);
+
+          const area = 2.0 * (dx * dy + dx * dz + dy * dz);
+          
+          if (area > 0 && area < 1e8) { 
+            totalSAH += area;
+          }
+        }
+
+        readBuffer.unmap();
+        readBuffer.destroy();
+
+        const sahFormat = (totalSAH).toFixed(2);
+        document.getElementById("sahCounter").textContent = `SAH: ${sahFormat}`;
+      }
+
       function renderFrame(GPUApp, scene, time) {
         var useRayTracing = document.getElementById("raytracingCheckbox").checked;
         const isAnimating = document.getElementById("animateCheckbox").checked;
+        const optimizeBVH = document.getElementById("optimizeBVHCheckbox").checked;
         if (isAnimating)
           animate(scene, time);
         updateUniforms(GPUApp, scene);
@@ -1775,9 +2223,11 @@
 
         const encoder = GPUApp.device.createCommandEncoder();
 
-        var isnotok = false;
-        // Computing global AABB wireframe
-        if (GPUApp.countFrame < 2) {
+        document.getElementById("optimizeBVHCheckbox").addEventListener("change", () => {
+          GPUApp.countFrame = 0; // to force computation
+        });
+
+        if (GPUApp.countFrame < 1) {
           const passEncoder = encoder.beginComputePass();
           passEncoder.setPipeline(GPUApp.trianglePipeline);
           passEncoder.setBindGroup(0, GPUApp.bindGroup1);
@@ -1794,9 +2244,9 @@
               label: 'bindGrouploop',
               layout: GPUApp.aabbPipeline.getBindGroupLayout(0),
               entries: [
-                  // { binding: 0, resource: { buffer: GPUApp.meshBuffers.triangleBuffer } }, // Unused here
-                  { binding: 1, resource: { buffer: inputBuffer } },    // Input AABBs
-                  { binding: 2, resource: { buffer: outputBuffer } }    // Output AABBs
+                  // { binding: 0, resource: { buffer: GPUApp.meshBuffers.triangleBuffer } },
+                  { binding: 1, resource: { buffer: inputBuffer } },
+                  { binding: 2, resource: { buffer: outputBuffer } }
               ]
             });
 
@@ -1813,64 +2263,75 @@
           }
           
           passEncoder.end();
-          isnotok = updateWireframeShader(GPUApp, encoder, inputBuffer);
+          updateWireframeShader(GPUApp, encoder, inputBuffer);
+          // debugLogBounds(GPUApp, inputBuffer);
 
-          debugLogBounds(GPUApp, inputBuffer);
+          // Morton code
+          const mortonEncoder = encoder.beginComputePass();
+          mortonEncoder.setPipeline(GPUApp.mortonPipeline);
+          mortonEncoder.setBindGroup(0, GPUApp.mortonBindGroup);
+
+          const dispatchCount = Math.ceil(GPUApp.triangleCount / GPUApp.workgroupSize);
+          mortonEncoder.dispatchWorkgroups(dispatchCount);
+          mortonEncoder.end();
+
+          // Radix sort. We do 8 pass because we have 8 * 4bits sequences in a 32 bits sequence(size of the morton code). We sort the codes by looking at each 4bits successively
+          // console.log("Sort workgroups to dispatch:", GPUApp.numSortWorkgroups);
+          const sortEncoder = encoder.beginComputePass();
+          for (let i = 0; i < 8; i++) {
+            sortEncoder.setPipeline(GPUApp.histogramPipeline);
+            sortEncoder.setBindGroup(0, GPUApp.histogramBindGroups[i]);
+            sortEncoder.dispatchWorkgroups(GPUApp.numSortWorkgroups);
+
+            sortEncoder.setPipeline(GPUApp.offsetPipeline);
+            sortEncoder.setBindGroup(0, GPUApp.offsetBindGroup);
+            sortEncoder.dispatchWorkgroups(1); // Single workgroup because we compute offsets sequentially (to avoid moving buffers between CPU and GPU)
+
+            sortEncoder.setPipeline(GPUApp.placePipeline);
+            sortEncoder.setBindGroup(0, GPUApp.placeBindGroups[i]);
+            sortEncoder.dispatchWorkgroups(GPUApp.numSortWorkgroups);
+          }
+          sortEncoder.end();
+
+          // Build radix tree
+          const bvhEncoder = encoder.beginComputePass();
+          bvhEncoder.setPipeline(GPUApp.buildTreePipeline);
+          bvhEncoder.setBindGroup(0, GPUApp.buildTreeBindGroup);
+          bvhEncoder.dispatchWorkgroups(Math.ceil((GPUApp.triangleCount - 1) / GPUApp.workgroupSize));
+
+          // Clear atomic counter visited
+          bvhEncoder.setPipeline(GPUApp.clearVisitedPipeline);
+          bvhEncoder.setBindGroup(0, GPUApp.clearVisitedBinGroup); 
+          bvhEncoder.dispatchWorkgroups(Math.ceil((GPUApp.triangleCount * 2) / 64));
+          bvhEncoder.end();
+          // Update it with aabb bounds
+          for (let i = 0; i < 2; i++) { // To avoid holes
+              const aabbEncoder = encoder.beginComputePass({ label: `AABB pass ${i}` });
+              aabbEncoder.setPipeline(GPUApp.aabbTreePipeline);
+              aabbEncoder.setBindGroup(0, GPUApp.aabbTreeBindGroup);
+              aabbEncoder.dispatchWorkgroups(Math.ceil(GPUApp.triangleCount / GPUApp.workgroupSize));
+              aabbEncoder.end(); // Hardware cache flush!
+          }
+
+          // Optimization of the BVH if box checked
+          if (document.getElementById("optimizeBVHCheckbox").checked) {
+            // Clear all visited to 0
+            const clearOptEncoder = encoder.beginComputePass({ label: "BVH optimization" });
+            clearOptEncoder.setPipeline(GPUApp.clearVisitedPipeline);
+            clearOptEncoder.setBindGroup(0, GPUApp.clearVisitedBinGroup); 
+            clearOptEncoder.dispatchWorkgroups(Math.ceil((GPUApp.triangleCount * 2) / 64));
+            clearOptEncoder.end()
+
+            // walk up the tree
+            for (let i = 0; i < 300; i++) {
+              const optEncoder = encoder.beginComputePass({ label: `Opti pass ${i}` });
+              optEncoder.setPipeline(GPUApp.optimizeBVHPipeline);
+              optEncoder.setBindGroup(0, GPUApp.optimizeBVHBindGroup);
+              optEncoder.dispatchWorkgroups(Math.ceil((GPUApp.triangleCount - 1) / 64));
+              optEncoder.end();
+              }
+          }
         }
-
-        // Morton code
-        const mortonEncoder = encoder.beginComputePass();
-        mortonEncoder.setPipeline(GPUApp.mortonPipeline);
-        mortonEncoder.setBindGroup(0, GPUApp.mortonBindGroup);
-
-        const dispatchCount = Math.ceil(GPUApp.triangleCount / GPUApp.workgroupSize);
-        mortonEncoder.dispatchWorkgroups(dispatchCount);
-        mortonEncoder.end();
-
-        // Radix sort. We do 8 pass because we have 8 * 4bits sequences in a 32 bits sequence(size of the morton code). We sort the codes by looking at each 4bits successively
-        // console.log("Sort Workgroups to Dispatch:", GPUApp.numSortWorkgroups);
-        const sortEncoder = encoder.beginComputePass();
-        for (let i = 0; i < 8; i++) {
-          sortEncoder.setPipeline(GPUApp.histogramPipeline);
-          sortEncoder.setBindGroup(0, GPUApp.histogramBindGroups[i]);
-          sortEncoder.dispatchWorkgroups(GPUApp.numSortWorkgroups);
-
-          sortEncoder.setPipeline(GPUApp.offsetPipeline);
-          sortEncoder.setBindGroup(0, GPUApp.offsetBindGroup);
-          sortEncoder.dispatchWorkgroups(1); // Single workgroup because we compute offsets sequentially (to avoid moving buffers between CPU and GPU)
-
-          sortEncoder.setPipeline(GPUApp.placePipeline);
-          sortEncoder.setBindGroup(0, GPUApp.placeBindGroups[i]);
-          sortEncoder.dispatchWorkgroups(GPUApp.numSortWorkgroups);
-        }
-        sortEncoder.end();
-
-        // Build radix tree
-        const bvhEncoder = encoder.beginComputePass();
-        bvhEncoder.setPipeline(GPUApp.buildTreePipeline);
-        bvhEncoder.setBindGroup(0, GPUApp.buildTreeBindGroup);
-        bvhEncoder.dispatchWorkgroups(Math.ceil((GPUApp.triangleCount - 1) / GPUApp.workgroupSize));
-
-        // Update it with aabb bounds
-        bvhEncoder.setPipeline(GPUApp.aabbTreePipeline);
-        bvhEncoder.setBindGroup(0, GPUApp.aabbTreeBindGroup);
-        bvhEncoder.dispatchWorkgroups(Math.ceil(GPUApp.triangleCount / GPUApp.workgroupSize));
-
-        bvhEncoder.end();
-
-        // Optimization of the BVH
-        const optEncoder = encoder.beginComputePass({ label: "BVH Optimization Pass" });
-
-        optEncoder.setPipeline(GPUApp.clearVisitedPipeline);
-        optEncoder.setBindGroup(0, GPUApp.clearVisitedBinGroup);
-        optEncoder.dispatchWorkgroups(Math.ceil((GPUApp.triangleCount - 1) / 64));
-
-        optEncoder.setPipeline(GPUApp.optimizeBVHPipeline);
-        optEncoder.setBindGroup(0, GPUApp.optimizeBVHBindGroup);
-        optEncoder.dispatchWorkgroups(Math.ceil(GPUApp.triangleCount / 64));
-
-        optEncoder.end();
-
 
         const renderPass = encoder.beginRenderPass({
           label: "Main rendering pass",
@@ -1918,32 +2379,38 @@
         const commandBuffer = encoder.finish();
         GPUApp.device.queue.submit([commandBuffer]);
 
-        // if (isnotok && GPUApp.countFrame <= 2) {
-        //   if (GPUApp.aabbReadBuffer.mapState === 'unmapped') {
-        //     const copyEncoder = GPUApp.device.createCommandEncoder();
-        //     copyEncoder.copyBufferToBuffer(GPUApp.aabbStagingBuffer, 0, GPUApp.aabbReadBuffer, 0, 32);
-        //     GPUApp.device.queue.submit([copyEncoder.finish()]);
-
-        //     GPUApp.aabbReadBuffer.mapAsync(GPUMapMode.READ).then(() => {
-        //       const range = GPUApp.aabbReadBuffer.getMappedRange();
-        //       const f32 = new Float32Array(range);
-              
-        //       const min = [f32[0], f32[1], f32[2]];
-        //       const max = [f32[4], f32[5], f32[6]];
-              
-        //       GPUApp.aabbReadBuffer.unmap();
-
-        //       const newVertices = createAABBWires(min, max);
-        //       GPUApp.device.queue.writeBuffer(GPUApp.wireframeBuffer, 0, newVertices);
-        //     });
-        //   }
-        // }
-
         if (GPUApp.countFrame === 0) {
-          debugCheckSort(GPUApp, GPUApp.mortonBufferA, GPUApp.triangleCount);
+          // debugCheckSort(GPUApp, GPUApp.mortonBufferA, GPUApp.triangleCount);
+          updateSAHCost(GPUApp);
         }
 
-        GPUApp.countFrame += 1;
+        if (GPUApp.countFrame < 2) {
+          GPUApp.countFrame += 1;
+        }
+        
+        // COmputing performances
+        GPUApp.framesForPerf++;
+        const currentPerfTime = performance.now();
+        const elapsedPerfTime = currentPerfTime - GPUApp.lastPerfTime;
+
+        // Update once every 1s
+        if (elapsedPerfTime >= 1000.0) {
+            const fps = GPUApp.framesForPerf / (elapsedPerfTime / 1000.0);
+            const raysPerFrame = GPUApp.canvas.width * GPUApp.canvas.height;
+            const mRaysPerSecond = (fps * raysPerFrame) / 1000000.0;
+            
+            document.getElementById("perfCounter").textContent = 
+                `FPS: ${fps.toFixed(1)} | MRays/s: ${mRaysPerSecond.toFixed(2)}`;
+            
+            GPUApp.lastPerfTime = currentPerfTime;
+            GPUApp.framesForPerf = 0;
+        }
+        // --------------------------------------------------
+
+        if (GPUApp.countFrame < 2) {
+          GPUApp.countFrame += 1;
+        }
+
         requestAnimationFrame(function(time) {renderFrame (GPUApp, scene, time)});
       }
 

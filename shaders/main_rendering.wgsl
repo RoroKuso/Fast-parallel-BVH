@@ -42,6 +42,8 @@ struct Scene {
     numOfLightSources: f32,
     showBVH: f32,
     numLeaves: f32,
+    showHeatmap: f32,
+    _pad: vec3<f32>,
 };
 
 struct AABB {
@@ -303,7 +305,7 @@ fn isEdge(p: vec3<f32>, min: vec3<f32>, max: vec3<f32>, thickness: f32) -> bool 
     let dMax = abs(p - max);
     let dist = min(dMin, dMax); // Smallest distance to any wall
 
-    // Check if close to at least 2 axes (meaning it's on a corner/edge)
+    // Check if close to at least 2 axes
     let onX = (dist.y < thickness && dist.z < thickness);
     let onY = (dist.x < thickness && dist.z < thickness);
     let onZ = (dist.x < thickness && dist.y < thickness);
@@ -368,6 +370,7 @@ fn rayTrace(
             maxDistance: f32, // Ignore intersections found further away
             anyHit: bool, // Return as soon as an intersection is found if true
             hit: ptr<function, Hit>, // Filled only if an intersection is found and anyHit is false
+            traversal_steps: ptr<function, u32>
             ) -> bool {
     var intersectionFound = false;
     var closest_t = maxDistance;
@@ -403,15 +406,16 @@ fn rayTrace(
     stack[0] = 0u;
 
     while(stack_ptr != 0xffffffffu) { 
+        *traversal_steps = *traversal_steps + 1u;
         let node_idx = stack[stack_ptr];
-        stack_ptr--; // Pop
+        stack_ptr--;
 
         let node = treeNodes[node_idx];
         let hitInfo = intersectAABB(ray.origin, ray.direction, node.aabbMin.xyz, node.aabbMax.xyz);
         
-        // If the ray hits the box AND the box is closer than our best triangle hit
+        // If the ray hits the box and the box is closer than the best triangle hit
         if (hitInfo.hit && hitInfo.tNear <= closest_t) {
-            // *traversal_steps = *traversal_steps + 1u; 
+            //*traversal_steps = *traversal_steps + 1u; 
             
             // Check if it is a leaf node (leaves are stored in the second half of the array)
             if (node_idx >= u32(scene.numLeaves) - 1u) {
@@ -426,7 +430,7 @@ fn rayTrace(
                 let p1 = getVertPos(mainMesh.posOffset + triangle.y);
                 let p2 = getVertPos(mainMesh.posOffset + triangle.z);
                 
-                // Tighten the bounds: only accept if it's closer than closest_t
+                // only accept if it's closer than closest_t
                 if (intersectTriangle(ray, p0, p1, p2, true, 0.0, closest_t, &triHit)) {
                     *hit = triHit;
                     closest_t = triHit.t;
@@ -434,7 +438,6 @@ fn rayTrace(
                     if (anyHit) { return true; }
                 }
             } else {
-                // It's an internal node: Push children to the stack
                 stack_ptr++;
                 stack[stack_ptr] = node.leftChild;
                 stack_ptr++;
@@ -458,6 +461,8 @@ fn shadeRT(hit: Hit) -> vec4f {
     let viewPosition = (cam.viewMat * cam.modelMat * vec4f(position, 1.0)).xyz;
     let wo = normalize(-viewPosition);
     let numOfLights = u32(scene.numOfLightSources);
+    var shadow_steps: u32 = 0u; // not used
+
     for (var lightSourceIndex = 0u; lightSourceIndex < numOfLights; lightSourceIndex++) {
         let l = lightSources[lightSourceIndex];
         if (bool(l.rayTracedShadows) == true) {
@@ -468,7 +473,7 @@ fn shadeRT(hit: Hit) -> vec4f {
             shadowRay.direction = normalize(pos2light);
             shadowRay.origin = position + shadowBias * normal;
             var shadowHit : Hit;
-            let inShadow = rayTrace(shadowRay, lightDist + EPSILON, true, &shadowHit); // Any hit is valid for shadow rays
+            let inShadow = rayTrace(shadowRay, lightDist + EPSILON, true, &shadowHit, &shadow_steps);
             if (inShadow == false || (inShadow == true && shadowHit.t > lightDist)) {
                 colorResponse += lightShade(viewPosition, normal, mesh.materialIndex, lightSourceIndex, wo); 
             }
@@ -501,7 +506,21 @@ fn rayFragmentMain(input: RayFragmentInput) -> @location(0) vec4f {
     let ray = rayAt(coord, scene.camera);
     var colorResponse = vec4f(0.0, 0.0, 0.0, 1.0);
     var hit: Hit;
-    let is_hit = rayTrace(ray, MAX_DISTANCE, false, &hit);
+    var traversal_steps: u32 = 0u;
+    let is_hit = rayTrace(ray, MAX_DISTANCE, false, &hit, &traversal_steps);
+
+    if (scene.showHeatmap > 0.0) {
+
+        let mainMeshIndex = u32(scene.numOfMeshes) - 1u;
+
+        if (is_hit && hit.meshIndex == mainMeshIndex) {
+            let heat = min(f32(traversal_steps) / 160, 1.0);
+            return vec4f(heat, 0.0, 0.0, 1.0);
+        } else {
+            return vec4f(0.0, 0.0, 0.0, 1.0);
+        }
+    }
+
     if (is_hit == true) {
         colorResponse = shadeRT(hit);
     }
@@ -524,14 +543,14 @@ fn rayFragmentMain(input: RayFragmentInput) -> @location(0) vec4f {
         if (!is_hit || hitInfo.tNear < tScene) {
             let hitPoint = ray.origin + ray.direction * hitInfo.tNear;
             if (isEdge(hitPoint, aabbMin, aabbMax, thickness)) {
-                return vec4<f32>(0.0, 1.0, 0.0, 1.0); // Green Wireframe
+                return vec4<f32>(0.0, 1.0, 0.0, 1.0);
             }
         }
 
         if (!is_hit || hitInfo.tFar < tScene) {
             let hitPoint = ray.origin + ray.direction * hitInfo.tFar;
             if (isEdge(hitPoint, aabbMin, aabbMax, thickness)) {
-                return vec4<f32>(0.0, 1.0, 0.0, 1.0); // Green Wireframe
+                return vec4<f32>(0.0, 1.0, 0.0, 1.0); 
             }
         }
     }

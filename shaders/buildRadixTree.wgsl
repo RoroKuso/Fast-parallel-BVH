@@ -106,7 +106,6 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var left: u32;
     var right: u32;
 
-    // [0, num_leaves - 1) are internal nodes
     if (min_ij == gamma) {
         left = u32((num_leaves - 1) + gamma); // left is a leaf
     } else {

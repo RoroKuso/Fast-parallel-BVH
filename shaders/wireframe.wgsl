@@ -30,6 +30,6 @@ fn vert_main(@location(0) position : vec3<f32>, @builtin(instance_index) instanc
 
 @fragment
 fn frag_main() -> @location(0) vec4<f32> {
-    // return uniforms.color; // Draw solid color (e.g., Green)
+    // return uniforms.color;
     return vec4<f32>(0.0, 1.0, 0.0, 1.0);
 }

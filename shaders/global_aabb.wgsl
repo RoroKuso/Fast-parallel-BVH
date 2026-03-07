@@ -33,7 +33,7 @@ fn reduce_triangles(@builtin(global_invocation_id) global_id: vec3<u32>, @builti
     }
     workgroupBarrier();
 
-    // reduce 256 -> 128 ...
+    // reduce 256 -> 128 -> ...
     for (var s = 128u; s > 0u; s >>= 1u) {
         if (tid < s) {
             sharedMin[tid] = min(sharedMin[tid], sharedMin[tid + s]);
